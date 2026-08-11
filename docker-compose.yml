@@ -1,0 +1,27 @@
+version: "3.8"
+
+services:
+  homeassistant:
+    container_name: homeassistant
+    image: ghcr.io/home-assistant/home-assistant:stable
+    volumes:
+      - ./config:/config
+      - /run/dbus:/run/dbus:ro
+    restart: unless-stopped
+    privileged: true
+    network_mode: host
+    environment:
+      - TZ=Europe/Oslo
+
+  api-gateway:
+    container_name: api-gateway
+    build: ./api-gateway
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./api-gateway/app:/app/app
+    environment:
+      - TZ=Europe/Oslo
+    depends_on:
+      - homeassistant

@@ -1,0 +1,7 @@
+{
+  "files.eol": "\n",
+  "yaml.schemas": {
+    "https://raw.githubusercontent.com/home-assistant/core/dev/homeassistant/components/*/manifest.json": "manifest.json"
+  },
+  "python.defaultInterpreterPath": "/usr/bin/python3"
+}

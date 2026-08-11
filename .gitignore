@@ -1,0 +1,5 @@
+config/*
+!config/.gitkeep
+*.log
+__pycache__/
+.venv/

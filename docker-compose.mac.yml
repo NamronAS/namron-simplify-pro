@@ -1,0 +1,27 @@
+# For lokal utvikling på Mac (Docker Desktop). Ingen Zigbee/BLE-tilgang her -
+# kun for å jobbe raskt med API Gateway, CloudConnector-stubbing, og HA-registre/automasjoner.
+# Når noe skal testes mot ekte maskinvare: flytt config/-mappen til RPi4 og kjør docker-compose.yml der.
+version: "3.8"
+
+services:
+  homeassistant:
+    container_name: homeassistant
+    image: ghcr.io/home-assistant/home-assistant:stable
+    ports:
+      - "8123:8123"
+    volumes:
+      - ./config:/config
+    environment:
+      - TZ=Europe/Oslo
+
+  api-gateway:
+    container_name: api-gateway
+    build: ./api-gateway
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./api-gateway/app:/app/app
+    environment:
+      - TZ=Europe/Oslo
+    depends_on:
+      - homeassistant
