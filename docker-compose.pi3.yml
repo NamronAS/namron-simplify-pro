@@ -1,0 +1,29 @@
+# Overstyring for test på Raspberry Pi 3 (1 GB RAM, minnekort).
+#
+# Brukes SAMMEN med docker-compose.yml – endrer ikke Pi 4-oppsettet:
+#   docker compose -f docker-compose.yml -f docker-compose.pi3.yml up -d
+#
+# Formål: finne nedre grense for maskinvare (Sprint 0, ticket 0.4/0.9).
+# - Loggrotasjon per container: skåner minnekortet og hindrer at disken fylles.
+# - Harde minnegrenser på gateway og Mosquitto, slik at de ikke kan "stjele" fra HA og
+#   slik at en eventuell lekkasje gir en tydelig OOM-hendelse på riktig container.
+# - Ingen hard grense på HA: vi vil måle hva HA faktisk trenger. Går totalen tom, er
+#   det kjernens OOM-killer som slår til, og det fanges av scripts/measure.sh.
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "2"
+
+services:
+  mosquitto:
+    logging: *default-logging
+    mem_limit: 64m
+
+  homeassistant:
+    logging: *default-logging
+
+  api-gateway:
+    logging: *default-logging
+    mem_limit: 256m

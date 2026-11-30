@@ -1,2 +1,11 @@
 fastapi==0.115.0
 uvicorn[standard]==0.32.0
+httpx==0.27.2
+python-jose[cryptography]==3.3.0
+passlib[bcrypt]==1.7.4
+# passlib 1.7.4 sin bcrypt-backend krasjer mot bcrypt>=4.1 (fjernet `__about__`-attributtet
+# passlib bruker til versjonsdeteksjon, og håndhever samtidig 72-byte-grensen strengt i stedet
+# for å trunkere som eldre bcrypt gjorde) - pin til siste kjente kompatible versjon.
+bcrypt==4.0.1
+python-multipart==0.0.12
+websockets==13.1

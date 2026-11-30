@@ -3,5 +3,6 @@
   "yaml.schemas": {
     "https://raw.githubusercontent.com/home-assistant/core/dev/homeassistant/components/*/manifest.json": "manifest.json"
   },
-  "python.defaultInterpreterPath": "/usr/bin/python3"
+  "python.defaultInterpreterPath": "/usr/bin/python3",
+  "python-envs.defaultEnvManager": "ms-python.python:system"
 }

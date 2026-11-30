@@ -1,0 +1,37 @@
+# HA-konfigurasjon for Pi 3-test (kopieres til config/configuration.yaml av pi3-setup.sh
+# hvis den ikke finnes fra før). Mål: minst mulig skriving til minnekort og lavt minnebruk.
+#
+# `default_config` er bevisst IKKE med – den laster mange integrasjoner vi ikke trenger
+# (media, cloud, energy, map osv.). Vi tar kun med det stacken faktisk bruker.
+
+homeassistant:
+  name: Simplify Pi3-test
+  time_zone: Europe/Oslo
+  # Gatewayen er avhengig av input_select.simplify_mode fra packages/simplify_mode.yaml
+  packages: !include_dir_named packages
+
+# Nødvendig for at API Gateway kan snakke med HA (REST/WebSocket)
+http:
+api:
+websocket_api:
+
+# Grunnleggende registre/funksjoner som gatewayen og automasjoner trenger
+config:
+automation: !include automations.yaml
+script:
+scene:
+input_boolean:
+input_number:
+input_select:
+# MQTT (Mosquitto på localhost:1883) legges til i UI, ikke i YAML.
+system_health:
+
+# Radio: ZHA og Bluetooth settes opp via UI når donglene står i.
+bluetooth:
+
+recorder:
+  purge_keep_days: 3
+  commit_interval: 30   # skriv til databasen hvert 30. s i stedet for hvert sekund
+
+logger:
+  default: warning

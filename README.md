@@ -70,6 +70,17 @@ Ny tjeneste i begge compose-filene: `api-gateway/`, en minimal FastAPI-app med `
 
 `./api-gateway/app` er volum-mountet inn i containeren, så endringer i koden krever kun en restart av tjenesten (`docker compose restart api-gateway`), ikke full rebuild – rebuild trengs bare når `requirements.txt` endres.
 
+### Kjøre tester lokalt
+
+```bash
+cd api-gateway
+python3 -m venv .venv && source .venv/bin/activate   # bruk Python 3.12/3.13 – 3.14 er ikke kompatibel med pinnet fastapi/pydantic ennå
+pip install -r requirements-dev.txt
+GATEWAY_DB_PATH=./data/gateway.db python -m pytest tests -q
+```
+
+`GATEWAY_DB_PATH` må settes eksplisitt utenfor Docker – uten den forsøker `state_store.py` å opprette `/app/data`, som ikke finnes lokalt.
+
 ## Del 0 – Fra scratch: Docker + VS Code
 
 Hvis Docker Desktop og VS Code ikke er installert ennå:
@@ -85,3 +96,34 @@ Hvis Docker Desktop og VS Code ikke er installert ennå:
    ```
 7. Sjekk at alt kjører: `docker compose -f docker-compose.mac.yml ps` – begge tjenestene skal vise "running"
 8. Åpne `http://localhost:8123` (HA onboarding) og `http://localhost:8000/health` (API Gateway) i nettleseren
+
+
+## Notater
+
+Konkret for å faktisk komme i gang med git nå (kjør i VS Code-terminalen, i prosjektmappen på Mac):
+
+bash
+git init
+git add .
+git commit -m "Sprint 0 starter: HA + API Gateway skjelett"
+
+Har dere ikke opprettet et remote repo hos Namron ennå (GitHub/GitLab/Azure DevOps — hva dere nå bruker internt), oppretter du et tomt der og kobler til:
+
+bash
+git remote add origin <url-til-repoet>
+git push -u origin main
+
+På Pi-en, første gang:
+
+bash
+git clone <url-til-repoet>
+cd namron-simplify-starter
+docker compose -f docker-compose.yml up -d --build
+
+Senere, etter endringer på Mac:
+
+bash
+git pull
+docker compose -f docker-compose.yml up -d --build
+
+Merk: --build trengs kun når api-gateway/-koden eller Dockerfile/requirements.txt har endret seg — for ren HA-konfigurasjonsendring holder det med up -d.

@@ -1,0 +1,300 @@
+import unittest
+
+from app.capabilities import (
+    CapabilityError,
+    build_capabilities,
+    infer_device_class,
+    resolve_capability_command,
+)
+from app.ha_client import build_device_payloads
+
+
+def _entity(entity_id, state, attributes=None, device_class=None):
+    return {
+        "entity_id": entity_id,
+        "state": state,
+        "attributes": attributes or {},
+        "device_class": device_class,
+    }
+
+
+class InferDeviceClassTests(unittest.TestCase):
+    def test_maps_known_ha_domains_to_namron_classes(self):
+        self.assertEqual(infer_device_class("light"), "light")
+        self.assertEqual(infer_device_class("switch"), "socket")
+        self.assertEqual(infer_device_class("climate"), "thermostat")
+        self.assertEqual(infer_device_class("cover"), "windowcoverings")
+        self.assertEqual(infer_device_class("sensor"), "sensor")
+        self.assertEqual(infer_device_class("binary_sensor"), "alarm_sensor")
+        self.assertEqual(infer_device_class("lock"), "lock")
+        self.assertEqual(infer_device_class("fan"), "fan")
+
+    def test_falls_back_to_other_for_unknown_domain(self):
+        self.assertEqual(infer_device_class("device"), "other")
+        self.assertEqual(infer_device_class("something_new"), "other")
+
+
+class DimmerCapabilityTests(unittest.TestCase):
+    """Mirrors scripts/mock_mqtt_devices.py::add_dimmer - light + power/energy sensors."""
+
+    def test_dimmer_exposes_onoff_dim_and_power_capabilities(self):
+        entities = [
+            _entity("light.mock_dimmer_01", "on", {"brightness": 191, "supported_color_modes": ["brightness"]}),
+            _entity("sensor.mock_dimmer_01_power_w", "42.5", {"device_class": "power", "unit_of_measurement": "W"}),
+            _entity("sensor.mock_dimmer_01_energy_kwh", "1.2", {"device_class": "energy", "unit_of_measurement": "kWh"}),
+        ]
+
+        capability_ids, obj = build_capabilities(entities)
+
+        self.assertIn("onoff", capability_ids)
+        self.assertIn("dim", capability_ids)
+        self.assertIn("measure_power", capability_ids)
+        self.assertIn("meter_power", capability_ids)
+        self.assertNotIn("light_temperature", capability_ids)
+        self.assertNotIn("light_hue", capability_ids)
+
+        self.assertEqual(obj["onoff"]["value"], True)
+        self.assertTrue(obj["onoff"]["setable"])
+        self.assertEqual(obj["dim"]["value"], round(191 / 255, 2))
+        self.assertTrue(obj["dim"]["setable"])
+        self.assertEqual(obj["measure_power"]["value"], 42.5)
+        self.assertFalse(obj["measure_power"]["setable"])
+        self.assertEqual(obj["measure_power"]["unit"], "W")
+        self.assertEqual(obj["meter_power"]["value"], 1.2)
+
+    def test_dim_write_converts_0_to_1_scale_to_ha_brightness_255(self):
+        entities = [_entity("light.mock_dimmer_01", "on", {"brightness": 100})]
+        command = resolve_capability_command(entities, "dim", 0.5)
+        self.assertEqual(command["domain"], "light")
+        self.assertEqual(command["service"], "turn_on")
+        self.assertEqual(command["service_data"], {"entity_id": "light.mock_dimmer_01", "brightness": 128})
+
+    def test_onoff_write_picks_turn_off_for_falsy_value(self):
+        entities = [_entity("light.mock_dimmer_01", "on", {})]
+        command = resolve_capability_command(entities, "onoff", False)
+        self.assertEqual(command["service"], "turn_off")
+        self.assertEqual(command["service_data"], {"entity_id": "light.mock_dimmer_01"})
+
+
+class RelayCapabilityTests(unittest.TestCase):
+    """Mirrors scripts/mock_mqtt_devices.py::add_relay - switch + power/energy sensors."""
+
+    def test_relay_exposes_only_onoff_and_power_capabilities(self):
+        entities = [
+            _entity("switch.mock_relay_01", "off", {}),
+            _entity("sensor.mock_relay_01_power_w", "0", {"device_class": "power", "unit_of_measurement": "W"}),
+        ]
+
+        capability_ids, obj = build_capabilities(entities)
+
+        self.assertEqual(set(capability_ids), {"onoff", "measure_power"})
+        self.assertEqual(obj["onoff"]["value"], False)
+        self.assertEqual(infer_device_class("switch"), "socket")
+
+    def test_onoff_write_targets_switch_domain_when_no_light_present(self):
+        entities = [_entity("switch.mock_relay_01", "off", {})]
+        command = resolve_capability_command(entities, "onoff", True)
+        self.assertEqual(command["domain"], "switch")
+        self.assertEqual(command["service"], "turn_on")
+
+
+class ThermostatCapabilityTests(unittest.TestCase):
+    """Mirrors scripts/mock_mqtt_devices.py::add_thermostat."""
+
+    def test_thermostat_exposes_target_and_measured_temperature_plus_mode(self):
+        entities = [
+            _entity(
+                "climate.mock_thermostat_01",
+                "heat",
+                {
+                    "current_temperature": 21.0,
+                    "temperature": 21.5,
+                    "min_temp": 5,
+                    "max_temp": 30,
+                    "target_temp_step": 0.5,
+                    "hvac_modes": ["heat", "off"],
+                },
+            ),
+        ]
+
+        capability_ids, obj = build_capabilities(entities)
+
+        self.assertIn("target_temperature", capability_ids)
+        self.assertIn("measure_temperature", capability_ids)
+        self.assertIn("thermostat_mode", capability_ids)
+        self.assertEqual(obj["target_temperature"]["value"], 21.5)
+        self.assertEqual(obj["target_temperature"]["min"], 5)
+        self.assertEqual(obj["target_temperature"]["max"], 30)
+        self.assertEqual(obj["measure_temperature"]["value"], 21.0)
+        self.assertEqual(obj["thermostat_mode"]["value"], "heat")
+        self.assertEqual(
+            {opt["id"] for opt in obj["thermostat_mode"]["options"]}, {"heat", "off"}
+        )
+
+    def test_target_temperature_write_calls_climate_set_temperature(self):
+        entities = [_entity("climate.mock_thermostat_01", "heat", {})]
+        command = resolve_capability_command(entities, "target_temperature", 22.5)
+        self.assertEqual(
+            command,
+            {
+                "domain": "climate",
+                "service": "set_temperature",
+                "service_data": {"entity_id": "climate.mock_thermostat_01", "temperature": 22.5},
+            },
+        )
+
+    def test_thermostat_mode_write_maps_fan_back_to_ha_fan_only(self):
+        entities = [_entity("climate.mock_thermostat_01", "heat", {})]
+        command = resolve_capability_command(entities, "thermostat_mode", "fan")
+        self.assertEqual(command["service_data"]["hvac_mode"], "fan_only")
+
+
+class CctLightCapabilityTests(unittest.TestCase):
+    """Mirrors scripts/mock_mqtt_devices.py::add_cct_light - brightness + Kelvin color temp."""
+
+    def test_cct_light_exposes_dim_and_light_temperature_in_kelvin(self):
+        entities = [
+            _entity(
+                "light.mock_cct_01",
+                "on",
+                {
+                    "brightness": 255,
+                    "color_temp_kelvin": 4000,
+                    "supported_color_modes": ["brightness", "color_temp"],
+                    "color_mode": "color_temp",
+                },
+            ),
+        ]
+
+        capability_ids, obj = build_capabilities(entities)
+
+        self.assertIn("light_temperature", capability_ids)
+        self.assertEqual(obj["light_temperature"]["value"], 4000)
+        self.assertEqual(obj["light_temperature"]["unit"], "K")
+        # Ingen RGB-støtte -> ingen hue/saturation/mode-capabilities
+        self.assertNotIn("light_hue", capability_ids)
+        self.assertNotIn("light_mode", capability_ids)
+
+    def test_falls_back_to_mireds_conversion_when_kelvin_attribute_missing(self):
+        entities = [_entity("light.mock_cct_01", "on", {"color_temp": 250, "supported_color_modes": ["color_temp"]})]
+        _, obj = build_capabilities(entities)
+        self.assertEqual(obj["light_temperature"]["value"], 4000)  # 1_000_000 / 250
+
+    def test_light_temperature_write_clamps_to_valid_kelvin_range(self):
+        entities = [_entity("light.mock_cct_01", "on", {})]
+        command = resolve_capability_command(entities, "light_temperature", 9000)
+        self.assertEqual(command["service_data"]["color_temp_kelvin"], 6500)
+
+
+class RgbLightCapabilityTests(unittest.TestCase):
+    """Mirrors scripts/mock_mqtt_devices.py::add_rgb_light / add_rgbw_light / add_rgbcct_light."""
+
+    def test_rgb_light_exposes_hue_and_saturation_from_hs_color(self):
+        entities = [
+            _entity(
+                "light.mock_rgb_01",
+                "on",
+                {"brightness": 255, "hs_color": [120.0, 50.0], "supported_color_modes": ["brightness", "rgb"]},
+            ),
+        ]
+        capability_ids, obj = build_capabilities(entities)
+        self.assertIn("light_hue", capability_ids)
+        self.assertIn("light_saturation", capability_ids)
+        self.assertAlmostEqual(obj["light_hue"]["value"], 120 / 360, places=2)
+        self.assertAlmostEqual(obj["light_saturation"]["value"], 0.5, places=2)
+        self.assertNotIn("light_mode", capability_ids)  # ingen color_temp-støtte på ren RGB
+
+    def test_rgb_light_derives_hue_saturation_from_raw_rgb_when_hs_color_absent(self):
+        entities = [_entity("light.mock_rgb_01", "on", {"rgb_color": [255, 0, 0], "supported_color_modes": ["rgb"]})]
+        _, obj = build_capabilities(entities)
+        self.assertAlmostEqual(obj["light_hue"]["value"], 0.0, places=2)
+        self.assertAlmostEqual(obj["light_saturation"]["value"], 1.0, places=2)
+
+    def test_rgbcct_light_exposes_light_mode_when_both_color_and_temperature_supported(self):
+        entities = [
+            _entity(
+                "light.mock_rgbcct_01",
+                "on",
+                {
+                    "brightness": 200,
+                    "rgb_color": [255, 128, 64],
+                    "color_temp_kelvin": 4000,
+                    "color_mode": "color_temp",
+                    "supported_color_modes": ["brightness", "rgb", "color_temp"],
+                },
+            ),
+        ]
+        capability_ids, obj = build_capabilities(entities)
+        self.assertIn("light_mode", capability_ids)
+        self.assertEqual(obj["light_mode"]["value"], "temperature")
+        self.assertFalse(obj["light_mode"]["setable"])  # v1: kun lesbar, se kommentar i capabilities.py
+
+    def test_hue_write_preserves_current_saturation_and_sends_hs_color(self):
+        entities = [_entity("light.mock_rgb_01", "on", {"hs_color": [120.0, 50.0]})]
+        command = resolve_capability_command(entities, "light_hue", 0.0)
+        self.assertEqual(command["domain"], "light")
+        self.assertEqual(command["service_data"]["entity_id"], "light.mock_rgb_01")
+        self.assertEqual(command["service_data"]["hs_color"], [0.0, 50.0])
+
+
+class SensorAndBinarySensorCapabilityTests(unittest.TestCase):
+    def test_unmapped_sensor_device_class_is_skipped_quietly(self):
+        entities = [_entity("sensor.mock_unknown_01", "3", {"device_class": "something_unmapped"})]
+        capability_ids, _ = build_capabilities(entities)
+        self.assertEqual(capability_ids, [])
+
+    def test_binary_sensor_maps_known_device_classes(self):
+        entities = [_entity("binary_sensor.door_01", "on", {"device_class": "door"})]
+        _, obj = build_capabilities(entities)
+        self.assertIn("alarm_contact", obj)
+        self.assertTrue(obj["alarm_contact"]["value"])
+        self.assertFalse(obj["alarm_contact"]["setable"])
+
+    def test_binary_sensor_falls_back_to_alarm_generic_for_unknown_device_class(self):
+        entities = [_entity("binary_sensor.mystery_01", "off", {"device_class": "something_new"})]
+        _, obj = build_capabilities(entities)
+        self.assertIn("alarm_generic", obj)
+        self.assertFalse(obj["alarm_generic"]["value"])
+
+
+class UnsupportedCapabilityWriteTests(unittest.TestCase):
+    def test_raises_capability_error_for_unknown_capability_id(self):
+        with self.assertRaises(CapabilityError):
+            resolve_capability_command([_entity("light.x", "on", {})], "not_a_real_capability", 1)
+
+    def test_raises_capability_error_when_no_matching_entity_domain_present(self):
+        with self.assertRaises(CapabilityError):
+            resolve_capability_command([_entity("sensor.x", "1", {})], "dim", 0.5)
+
+
+class DevicePayloadIntegrationTests(unittest.TestCase):
+    """End-to-end via build_device_payloads (samme inngang som main.py bruker) for én enhet
+    med flere entiteter - bekrefter at class/capabilities/capabilities_obj kommer med additivt
+    ved siden av de eldre feltene, uten å endre dem."""
+
+    def test_device_payload_includes_class_and_capabilities_alongside_legacy_fields(self):
+        device_registry = [{"id": "dev-1", "name": "Stue lampe", "manufacturer": "Namron", "model": "Dimmer"}]
+        entity_registry = [
+            {"entity_id": "light.stue_lampe", "device_id": "dev-1", "platform": "mqtt", "unique_id": "stue_lampe", "original_name": "Stue lampe"},
+            {"entity_id": "sensor.stue_lampe_power_w", "device_id": "dev-1", "platform": "mqtt", "unique_id": "stue_lampe_power", "original_name": "Stue lampe Power"},
+        ]
+        states = [
+            {"entity_id": "light.stue_lampe", "state": "on", "attributes": {"friendly_name": "Stue lampe", "brightness": 128}},
+            {"entity_id": "sensor.stue_lampe_power_w", "state": "4.2", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+        ]
+
+        result = build_device_payloads(device_registry, entity_registry, states)
+        device = result[0]
+
+        # Eldre felt uendret
+        self.assertEqual(device["state"], "on")
+        self.assertEqual(device["brightness"], 128)
+        # Nye felt lagt til
+        self.assertEqual(device["class"], "light")
+        self.assertIn("dim", device["capabilities"])
+        self.assertIn("measure_power", device["capabilities"])
+        self.assertEqual(device["capabilities_obj"]["dim"]["value"], round(128 / 255, 2))
+
+
+if __name__ == "__main__":
+    unittest.main()

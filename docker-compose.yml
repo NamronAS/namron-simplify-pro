@@ -1,27 +1,53 @@
 version: "3.8"
 
 services:
+  mosquitto:
+    image: eclipse-mosquitto:2
+    container_name: mosquitto
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./config/mosquitto:/mosquitto/config
+      - ./config/mosquitto/data:/mosquitto/data
+      - ./config/mosquitto/log:/mosquitto/log
+
   homeassistant:
     container_name: homeassistant
     image: ghcr.io/home-assistant/home-assistant:stable
     volumes:
       - ./config:/config
       - /run/dbus:/run/dbus:ro
+      # Hele /dev, ikke bare en kopi ved oppstart: `privileged` alene gir kun enhetene som
+      # fantes da containeren startet. Med /dev montert ser HA også en Zigbee-/BLE-dongle som
+      # kobles til, flyttes til en annen USB-port eller re-enumereres etter oppstart.
+      # Pek ZHA på /dev/serial/by-id/... (stabil) - aldri /dev/ttyUSB0 (kan bytte nummer).
+      - /dev:/dev
     restart: unless-stopped
     privileged: true
     network_mode: host
     environment:
       - TZ=Europe/Oslo
+    depends_on:
+      - mosquitto
 
   api-gateway:
     container_name: api-gateway
     build: ./api-gateway
     restart: unless-stopped
-    ports:
-      - "8000:8000"
+    # Pi: network_mode: host slik at api-gateway når HA på localhost:8123.
+    # Port 8000 er direkte tilgjengelig på Pi-en uten portmapping.
+    network_mode: host
     volumes:
       - ./api-gateway/app:/app/app
+      - ./api-gateway/data:/app/data
+      # D-Bus systembuss - kreves av `nmcli` (app/network.py) for å lese/endre WiFi-tilstand
+      # via NetworkManager. Samme mount-mønster som homeassistant-tjenesten over.
+      - /run/dbus:/run/dbus:ro
+    env_file:
+      - .env
     environment:
       - TZ=Europe/Oslo
+      - HA_BASE_URL=http://localhost:8123
+      - GATEWAY_DB_PATH=/app/data/gateway.db
     depends_on:
       - homeassistant

@@ -1,0 +1,14 @@
+# Ekstra avhengigheter for lokal utvikling/test - trengs ikke i produksjonsimaget.
+-r requirements.txt
+
+# Brukes av scripts/mock_mqtt_devices.py og tests/test_mock_mqtt_devices.py
+paho-mqtt==2.1.0
+
+pytest==8.3.3
+
+# Test-only: lets test_automation_compiler.py actually *render* the Jinja expressions
+# automation_compiler.py generates (with `states`/`state_attr` stubbed) instead of just
+# asserting on string shape - verifies the Kleene AND/OR logic evaluates correctly for real
+# scenarios, self-contained, no live HA instance needed. Not a runtime gateway dependency -
+# HA itself renders these templates in production, the gateway only generates the strings.
+Jinja2==3.1.4

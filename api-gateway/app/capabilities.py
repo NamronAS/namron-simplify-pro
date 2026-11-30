@@ -1,0 +1,653 @@
+"""
+Capability-basert enhetsmodell - Homey-inspirert lag over HA sine rå entiteter.
+
+Se `docs/api/capability-model-proposal.md` i app-repoet (`namron-simplify-pro-app`) for
+bakgrunn og fullt skjema. Kort fortalt: i stedet for at appen må kjenne HA sitt
+domene/service-vokabular (`light.turn_on` + `brightness_pct`, `climate.set_temperature` +
+`temperature`, ...), eksponerer vi en flat, normalisert `capabilities`/`capabilities_obj`
+per enhet, og tar imot skriving via én uniform vei (`resolve_capability_command`) som
+oversetter tilbake til riktig HA-service internt.
+
+Dette er lagt til additivt ved siden av eksisterende `build_device_payloads`-felt
+(`state`, `brightness`, `hvac_mode`, ...) - ingen eksisterende felt fjernes her.
+"""
+from __future__ import annotations
+
+import colorsys
+from typing import Any
+
+
+class CapabilityError(ValueError):
+    """Kastes når en capability-skriving ikke kan oversettes til en HA-kommando."""
+
+
+# ---------------------------------------------------------------------------
+# class-vokabular: styrer design (flis/detaljside) i appen, ikke innhold
+# ---------------------------------------------------------------------------
+
+_DEVICE_TYPE_TO_CLASS = {
+    "light": "light",
+    "switch": "socket",
+    "climate": "thermostat",
+    "cover": "windowcoverings",
+    "sensor": "sensor",
+    "binary_sensor": "alarm_sensor",
+    "lock": "lock",
+    "fan": "fan",
+}
+
+
+def infer_device_class(device_type: str) -> str:
+    """Mapper dagens `_infer_device_type`-resultat (HA-domene-nært) til vår `class`-enum."""
+    return _DEVICE_TYPE_TO_CLASS.get(device_type, "other")
+
+
+# ---------------------------------------------------------------------------
+# Capability-metadata: norske titler + skjema-hint delt mellom alle enheter
+# ---------------------------------------------------------------------------
+
+_TITLES: dict[str, str] = {
+    "onoff": "På/av",
+    "dim": "Lysstyrke",
+    "light_hue": "Fargetone",
+    "light_saturation": "Fargemetning",
+    "light_temperature": "Fargetemperatur",
+    "light_mode": "Fargemodus",
+    "target_temperature": "Måltemperatur",
+    "measure_temperature": "Måletemperatur",
+    "thermostat_mode": "Driftsmodus",
+    "measure_humidity": "Luftfuktighet",
+    "measure_power": "Effekt",
+    "meter_power": "Forbruk",
+    "measure_voltage": "Spenning",
+    "measure_current": "Strøm",
+    "measure_battery": "Batterinivå",
+    "measure_pressure": "Lufttrykk",
+    "measure_luminance": "Lysstyrke (lux)",
+    "measure_co2": "CO2-nivå",
+    "measure_pm25": "Svevestøv (PM2.5)",
+    "meter_water": "Vannforbruk",
+    "meter_gas": "Gassforbruk",
+    "windowcoverings_state": "Bevegelse",
+    "windowcoverings_set": "Posisjon",
+    "windowcoverings_tilt_set": "Lamellvinkel",
+    "locked": "Låst",
+    "fan_speed": "Viftehastighet",
+    "alarm_contact": "Dør/vindu",
+    "alarm_motion": "Bevegelse",
+    "alarm_water": "Vannlekkasje",
+    "alarm_smoke": "Røyk",
+    "alarm_co": "CO-varsel",
+    "alarm_heat": "Overtemperatur",
+    "alarm_tamper": "Sabotasje",
+    "alarm_battery": "Lavt batteri",
+    "alarm_generic": "Varsel",
+    "button": "Trykk",
+}
+
+
+def _cap(
+    capability_id: str,
+    value: Any,
+    *,
+    type_: str,
+    getable: bool = True,
+    setable: bool = False,
+    unit: str | None = None,
+    min_: float | None = None,
+    max_: float | None = None,
+    step: float | None = None,
+    decimals: int | None = None,
+    ui_component: str = "sensor",
+    options: list[dict[str, str]] | None = None,
+    instance: str | None = None,
+) -> dict[str, Any]:
+    obj: dict[str, Any] = {
+        "id": capability_id,
+        "value": value,
+        "type": type_,
+        "getable": getable,
+        "setable": setable,
+        "title": _TITLES.get(capability_id, capability_id),
+        "unit": unit,
+        "ui_component": ui_component,
+    }
+    if min_ is not None:
+        obj["min"] = min_
+    if max_ is not None:
+        obj["max"] = max_
+    if step is not None:
+        obj["step"] = step
+    if decimals is not None:
+        obj["decimals"] = decimals
+    if options is not None:
+        obj["options"] = options
+    if instance is not None:
+        obj["instance"] = instance
+    return obj
+
+
+def _to_float(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _clamp(value: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, value))
+
+
+# ---------------------------------------------------------------------------
+# Sensor device_class -> capability-id (kun lesbare måleverdier/varsler)
+# ---------------------------------------------------------------------------
+
+_SENSOR_DEVICE_CLASS_MAP: dict[str, tuple[str, str | None]] = {
+    "power": ("measure_power", "W"),
+    "energy": ("meter_power", "kWh"),
+    "temperature": ("measure_temperature", "°C"),
+    "humidity": ("measure_humidity", "%"),
+    "battery": ("measure_battery", "%"),
+    "voltage": ("measure_voltage", "V"),
+    "current": ("measure_current", "A"),
+    "pressure": ("measure_pressure", "hPa"),
+    "atmospheric_pressure": ("measure_pressure", "hPa"),
+    "illuminance": ("measure_luminance", "lux"),
+    "carbon_dioxide": ("measure_co2", "ppm"),
+    "pm25": ("measure_pm25", "µg/m³"),
+    "water": ("meter_water", "m³"),
+    "gas": ("meter_gas", "m³"),
+}
+
+_BINARY_SENSOR_DEVICE_CLASS_MAP: dict[str, str] = {
+    "motion": "alarm_motion",
+    "occupancy": "alarm_motion",
+    "door": "alarm_contact",
+    "window": "alarm_contact",
+    "opening": "alarm_contact",
+    "garage_door": "alarm_contact",
+    "smoke": "alarm_smoke",
+    "gas": "alarm_co",
+    "carbon_monoxide": "alarm_co",
+    "moisture": "alarm_water",
+    "heat": "alarm_heat",
+    "tamper": "alarm_tamper",
+    "battery": "alarm_battery",
+}
+
+_HVAC_MODE_TO_THERMOSTAT_MODE = {
+    "off": "off",
+    "heat": "heat",
+    "cool": "cool",
+    "auto": "auto",
+    "heat_cool": "auto",
+    "fan_only": "fan",
+}
+_THERMOSTAT_MODE_TO_HVAC_MODE = {v: k for k, v in reversed(_HVAC_MODE_TO_THERMOSTAT_MODE.items())}
+_THERMOSTAT_MODE_TO_HVAC_MODE.setdefault("fan", "fan_only")
+
+_THERMOSTAT_MODE_TITLES = {
+    "off": "Av",
+    "heat": "Varme",
+    "cool": "Kjøling",
+    "auto": "Auto",
+    "fan": "Vifte",
+}
+
+
+def _light_color_temp_kelvin(attrs: dict[str, Any]) -> float | None:
+    kelvin = _to_float(attrs.get("color_temp_kelvin"))
+    if kelvin is not None:
+        return kelvin
+    mireds = _to_float(attrs.get("color_temp"))
+    if mireds and mireds > 0:
+        return round(1_000_000 / mireds)
+    return None
+
+
+def _light_hue_saturation(attrs: dict[str, Any]) -> tuple[float, float] | None:
+    """Henter hue (0..1) / saturation (0..1) fra hvilken som helst farge-representasjon HA rapporterer."""
+    hs = attrs.get("hs_color")
+    if isinstance(hs, (list, tuple)) and len(hs) == 2:
+        hue, sat = hs
+        return _clamp(float(hue) / 360.0, 0.0, 1.0), _clamp(float(sat) / 100.0, 0.0, 1.0)
+
+    for key in ("rgb_color", "rgbw_color", "rgbww_color"):
+        rgb = attrs.get(key)
+        if isinstance(rgb, (list, tuple)) and len(rgb) >= 3:
+            r, g, b = (int(v) / 255.0 for v in rgb[:3])
+            hue, sat, _v = colorsys.rgb_to_hsv(r, g, b)
+            return hue, sat
+    return None
+
+
+def _build_light_capabilities(attrs: dict[str, Any], state: str | None) -> dict[str, dict[str, Any]]:
+    caps: dict[str, dict[str, Any]] = {}
+    caps["onoff"] = _cap("onoff", state == "on", type_="boolean", setable=True, ui_component="toggle")
+
+    supported_modes = set(attrs.get("supported_color_modes") or [])
+    has_color = bool(supported_modes & {"hs", "rgb", "rgbw", "rgbww", "xy"}) or _light_hue_saturation(attrs) is not None
+    has_color_temp = "color_temp" in supported_modes or attrs.get("color_temp_kelvin") is not None or attrs.get("color_temp") is not None
+
+    if "brightness" in attrs or "brightness" in supported_modes or supported_modes:
+        brightness = _to_float(attrs.get("brightness"))
+        value = round(_clamp(brightness, 0, 255) / 255, 2) if brightness is not None else None
+        caps["dim"] = _cap(
+            "dim", value, type_="number", setable=True, min_=0, max_=1, step=0.01,
+            decimals=2, ui_component="slider",
+        )
+
+    if has_color_temp:
+        kelvin = _light_color_temp_kelvin(attrs)
+        caps["light_temperature"] = _cap(
+            "light_temperature", kelvin, type_="number", setable=True, unit="K",
+            min_=2000, max_=6500, step=100, ui_component="slider",
+        )
+
+    if has_color:
+        hs = _light_hue_saturation(attrs)
+        hue, sat = hs if hs is not None else (None, None)
+        caps["light_hue"] = _cap(
+            "light_hue", hue, type_="number", setable=True, min_=0, max_=1, step=0.01,
+            decimals=2, ui_component="color",
+        )
+        caps["light_saturation"] = _cap(
+            "light_saturation", sat, type_="number", setable=True, min_=0, max_=1, step=0.01,
+            decimals=2, ui_component="color",
+        )
+
+    if has_color and has_color_temp:
+        color_mode = attrs.get("color_mode")
+        mode_value = "temperature" if color_mode == "color_temp" else "color" if color_mode else None
+        # v1: kun lesbar. HA har ingen egen "bytt modus"-kommando - modus følger av hvilket
+        # felt (hs_color/rgb.../color_temp) som sist ble satt, se resolve_capability_command.
+        caps["light_mode"] = _cap(
+            "light_mode", mode_value, type_="enum", setable=False, ui_component="picker",
+            options=[{"id": "color", "title": "Farge"}, {"id": "temperature", "title": "Fargetemperatur"}],
+        )
+
+    return caps
+
+
+def _build_climate_capabilities(attrs: dict[str, Any], state: str | None) -> dict[str, dict[str, Any]]:
+    caps: dict[str, dict[str, Any]] = {}
+    target = _to_float(attrs.get("temperature"))
+    caps["target_temperature"] = _cap(
+        "target_temperature", target, type_="number", setable=True, unit="°C",
+        min_=_to_float(attrs.get("min_temp")) or 5, max_=_to_float(attrs.get("max_temp")) or 35,
+        step=_to_float(attrs.get("target_temp_step")) or 0.5, decimals=1, ui_component="slider",
+    )
+
+    current = _to_float(attrs.get("current_temperature"))
+    if current is not None:
+        caps["measure_temperature"] = _cap(
+            "measure_temperature", current, type_="number", unit="°C", decimals=1,
+        )
+
+    hvac_modes = attrs.get("hvac_modes") or ([state] if state else [])
+    options = []
+    for mode in hvac_modes:
+        mode_id = _HVAC_MODE_TO_THERMOSTAT_MODE.get(mode, mode)
+        options.append({"id": mode_id, "title": _THERMOSTAT_MODE_TITLES.get(mode_id, mode_id)})
+    caps["thermostat_mode"] = _cap(
+        "thermostat_mode", _HVAC_MODE_TO_THERMOSTAT_MODE.get(state or "", state), type_="enum",
+        setable=True, ui_component="picker", options=options or None,
+    )
+
+    humidity = _to_float(attrs.get("current_humidity"))
+    if humidity is not None:
+        caps["measure_humidity"] = _cap("measure_humidity", humidity, type_="number", unit="%")
+
+    return caps
+
+
+def _build_cover_capabilities(attrs: dict[str, Any], state: str | None) -> dict[str, dict[str, Any]]:
+    caps: dict[str, dict[str, Any]] = {}
+    direction = {"opening": "up", "closing": "down"}.get(state or "", "idle")
+    caps["windowcoverings_state"] = _cap(
+        "windowcoverings_state", direction, type_="enum", setable=True, ui_component="picker",
+        options=[{"id": "up", "title": "Opp"}, {"id": "idle", "title": "Stopp"}, {"id": "down", "title": "Ned"}],
+    )
+    position = _to_float(attrs.get("current_position"))
+    if position is not None:
+        caps["windowcoverings_set"] = _cap(
+            "windowcoverings_set", round(_clamp(position, 0, 100) / 100, 2), type_="number",
+            setable=True, min_=0, max_=1, step=0.01, decimals=2, ui_component="slider",
+        )
+    tilt = _to_float(attrs.get("current_tilt_position"))
+    if tilt is not None:
+        caps["windowcoverings_tilt_set"] = _cap(
+            "windowcoverings_tilt_set", round(_clamp(tilt, 0, 100) / 100, 2), type_="number",
+            setable=True, min_=0, max_=1, step=0.01, decimals=2, ui_component="slider",
+        )
+    return caps
+
+
+def _build_fan_capabilities(attrs: dict[str, Any], state: str | None) -> dict[str, dict[str, Any]]:
+    caps: dict[str, dict[str, Any]] = {}
+    caps["onoff"] = _cap("onoff", state == "on", type_="boolean", setable=True, ui_component="toggle")
+    percentage = _to_float(attrs.get("percentage"))
+    if percentage is not None:
+        caps["fan_speed"] = _cap(
+            "fan_speed", round(_clamp(percentage, 0, 100) / 100, 2), type_="number",
+            setable=True, min_=0, max_=1, step=0.01, decimals=2, ui_component="slider",
+        )
+    return caps
+
+
+def build_capabilities(entities: list[dict[str, Any]]) -> tuple[list[str], dict[str, dict[str, Any]]]:
+    """Bygger `capabilities`/`capabilities_obj` for en enhet ut fra dens grupperte HA-entiteter.
+
+    Flere entiteter kan bidra til samme capabilities_obj (f.eks. en dimmer sin `light.*` gir
+    onoff/dim, mens en tilhørende `sensor.*` med device_class=power gir measure_power) -
+    akkurat slik en Homey-enhet kan ha capabilities fra flere underliggende clusters.
+    """
+    capabilities_obj: dict[str, dict[str, Any]] = {}
+
+    for entity in entities:
+        entity_id = str(entity.get("entity_id") or "")
+        domain = entity_id.split(".", 1)[0] if "." in entity_id else ""
+        attrs = entity.get("attributes") if isinstance(entity.get("attributes"), dict) else {}
+        state = entity.get("state")
+
+        if domain == "light":
+            capabilities_obj.update(_build_light_capabilities(attrs, state))
+        elif domain == "switch":
+            capabilities_obj.setdefault(
+                "onoff", _cap("onoff", state == "on", type_="boolean", setable=True, ui_component="toggle")
+            )
+        elif domain == "climate":
+            capabilities_obj.update(_build_climate_capabilities(attrs, state))
+        elif domain == "cover":
+            capabilities_obj.update(_build_cover_capabilities(attrs, state))
+        elif domain == "fan":
+            capabilities_obj.update(_build_fan_capabilities(attrs, state))
+        elif domain == "lock":
+            capabilities_obj["locked"] = _cap(
+                "locked", state == "locked", type_="boolean", setable=True, ui_component="toggle"
+            )
+        elif domain == "sensor":
+            device_class = attrs.get("device_class") or entity.get("device_class")
+            mapped = _SENSOR_DEVICE_CLASS_MAP.get(device_class or "")
+            if mapped:
+                capability_id, unit = mapped
+                value = _to_float(state)
+                capabilities_obj[capability_id] = _cap(capability_id, value, type_="number", unit=unit)
+        elif domain == "binary_sensor":
+            device_class = attrs.get("device_class") or entity.get("device_class")
+            capability_id = _BINARY_SENSOR_DEVICE_CLASS_MAP.get(device_class or "", "alarm_generic")
+            capabilities_obj[capability_id] = _cap(capability_id, state == "on", type_="boolean")
+        elif domain == "button":
+            capabilities_obj["button"] = _cap("button", None, type_="boolean", getable=False, setable=True, ui_component="button")
+
+    return sorted(capabilities_obj.keys()), capabilities_obj
+
+
+# ---------------------------------------------------------------------------
+# Skriving: capability-id + verdi -> HA domain/service/service_data
+# ---------------------------------------------------------------------------
+
+def _find_entity(entities: list[dict[str, Any]], domain: str) -> dict[str, Any] | None:
+    for entity in entities:
+        entity_id = str(entity.get("entity_id") or "")
+        if entity_id.split(".", 1)[0] == domain:
+            return entity
+    return None
+
+
+def resolve_capability_command(
+    entities: list[dict[str, Any]], capability_id: str, value: Any
+) -> dict[str, Any]:
+    """Oversetter en `PUT .../capabilities/{capabilityId}`-skriving til én HA-servicekall.
+
+    Kaster `CapabilityError` hvis capability-en ikke finnes på enheten eller ikke er skrivbar.
+    """
+    if capability_id in {"onoff"}:
+        entity = _find_entity(entities, "light") or _find_entity(entities, "switch") or _find_entity(entities, "fan")
+        if entity is None:
+            raise CapabilityError("Fant ingen styrbar entitet for onoff")
+        entity_id = entity["entity_id"]
+        domain = entity_id.split(".", 1)[0]
+        return {"domain": domain, "service": "turn_on" if value else "turn_off", "service_data": {"entity_id": entity_id}}
+
+    if capability_id == "dim":
+        entity = _find_entity(entities, "light")
+        if entity is None:
+            raise CapabilityError("Fant ingen light-entitet for dim")
+        brightness = round(_clamp(float(value), 0, 1) * 255)
+        return {
+            "domain": "light", "service": "turn_on",
+            "service_data": {"entity_id": entity["entity_id"], "brightness": brightness},
+        }
+
+    if capability_id == "light_temperature":
+        entity = _find_entity(entities, "light")
+        if entity is None:
+            raise CapabilityError("Fant ingen light-entitet for light_temperature")
+        kelvin = round(_clamp(float(value), 2000, 6500))
+        return {
+            "domain": "light", "service": "turn_on",
+            "service_data": {"entity_id": entity["entity_id"], "color_temp_kelvin": kelvin},
+        }
+
+    if capability_id in {"light_hue", "light_saturation"}:
+        entity = _find_entity(entities, "light")
+        if entity is None:
+            raise CapabilityError(f"Fant ingen light-entitet for {capability_id}")
+        attrs = entity.get("attributes") if isinstance(entity.get("attributes"), dict) else {}
+        current = _light_hue_saturation(attrs) or (0.0, 1.0)
+        hue, sat = current
+        if capability_id == "light_hue":
+            hue = _clamp(float(value), 0, 1)
+        else:
+            sat = _clamp(float(value), 0, 1)
+        return {
+            "domain": "light", "service": "turn_on",
+            "service_data": {"entity_id": entity["entity_id"], "hs_color": [round(hue * 360, 1), round(sat * 100, 1)]},
+        }
+
+    if capability_id == "target_temperature":
+        entity = _find_entity(entities, "climate")
+        if entity is None:
+            raise CapabilityError("Fant ingen climate-entitet for target_temperature")
+        return {
+            "domain": "climate", "service": "set_temperature",
+            "service_data": {"entity_id": entity["entity_id"], "temperature": float(value)},
+        }
+
+    if capability_id == "thermostat_mode":
+        entity = _find_entity(entities, "climate")
+        if entity is None:
+            raise CapabilityError("Fant ingen climate-entitet for thermostat_mode")
+        hvac_mode = _THERMOSTAT_MODE_TO_HVAC_MODE.get(str(value), str(value))
+        return {
+            "domain": "climate", "service": "set_hvac_mode",
+            "service_data": {"entity_id": entity["entity_id"], "hvac_mode": hvac_mode},
+        }
+
+    if capability_id == "windowcoverings_state":
+        entity = _find_entity(entities, "cover")
+        if entity is None:
+            raise CapabilityError("Fant ingen cover-entitet for windowcoverings_state")
+        service = {"up": "open_cover", "down": "close_cover", "idle": "stop_cover"}.get(str(value))
+        if service is None:
+            raise CapabilityError("windowcoverings_state må være 'up', 'down' eller 'idle'")
+        return {"domain": "cover", "service": service, "service_data": {"entity_id": entity["entity_id"]}}
+
+    if capability_id == "windowcoverings_set":
+        entity = _find_entity(entities, "cover")
+        if entity is None:
+            raise CapabilityError("Fant ingen cover-entitet for windowcoverings_set")
+        position = round(_clamp(float(value), 0, 1) * 100)
+        return {
+            "domain": "cover", "service": "set_cover_position",
+            "service_data": {"entity_id": entity["entity_id"], "position": position},
+        }
+
+    if capability_id == "windowcoverings_tilt_set":
+        entity = _find_entity(entities, "cover")
+        if entity is None:
+            raise CapabilityError("Fant ingen cover-entitet for windowcoverings_tilt_set")
+        tilt = round(_clamp(float(value), 0, 1) * 100)
+        return {
+            "domain": "cover", "service": "set_cover_tilt_position",
+            "service_data": {"entity_id": entity["entity_id"], "tilt_position": tilt},
+        }
+
+    if capability_id == "locked":
+        entity = _find_entity(entities, "lock")
+        if entity is None:
+            raise CapabilityError("Fant ingen lock-entitet for locked")
+        return {
+            "domain": "lock", "service": "lock" if value else "unlock",
+            "service_data": {"entity_id": entity["entity_id"]},
+        }
+
+    if capability_id == "fan_speed":
+        entity = _find_entity(entities, "fan")
+        if entity is None:
+            raise CapabilityError("Fant ingen fan-entitet for fan_speed")
+        percentage = round(_clamp(float(value), 0, 1) * 100)
+        return {
+            "domain": "fan", "service": "set_percentage",
+            "service_data": {"entity_id": entity["entity_id"], "percentage": percentage},
+        }
+
+    if capability_id == "button":
+        entity = _find_entity(entities, "button")
+        if entity is None:
+            raise CapabilityError("Fant ingen button-entitet")
+        return {"domain": "button", "service": "press", "service_data": {"entity_id": entity["entity_id"]}}
+
+    raise CapabilityError(f"Capability '{capability_id}' er ikke skrivbar")
+
+
+# ---------------------------------------------------------------------------
+# Lesing for automasjoner: capability-id -> hvilken entitet + Jinja-uttrykk som
+# leser den normaliserte verdien. Leseside-speilbilde av `resolve_capability_command`
+# over - se docs/api/automation-model.md ("Generisk, capability-drevet UI") i app-repoet
+# for hvorfor automasjons-laget må gå via denne funksjonen i stedet for å hardkode en
+# egen enhetstype-liste.
+# ---------------------------------------------------------------------------
+
+class CapabilityWatch:
+    """Alt automation_compiler.py trenger for å bygge en trigger/condition-løvnode for én
+    capability på én enhet.
+
+    - `entity_id`: hvilken HA-entitet sin tilgjengelighet skal sjekkes (for "ukjent"-status i
+      Kleene-logikken, se automation_compiler.py) - IKKE nødvendigvis samme entitet
+      `value_template` leser fra kan variere, men er det i praksis for alle capabilities under.
+    - `kind`: "boolean" | "number" | "enum" - styrer hvilke comparatorer som gir mening.
+    - `value_template`: et Jinja-uttrykk (uten `{{ }}`) som gir den normaliserte verdien -
+      antar at entiteten finnes og ikke er unavailable/unknown (den sjekken gjøres av kalleren,
+      se automation_compiler.py sin Kleene-innpakning).
+    """
+
+    __slots__ = ("entity_id", "kind", "value_template")
+
+    def __init__(self, entity_id: str, kind: str, value_template: str) -> None:
+        self.entity_id = entity_id
+        self.kind = kind
+        self.value_template = value_template
+
+
+# capability-id -> (HA-domene å lete etter, kind, value_template-factory(entity_id))
+_DIRECT_SENSOR_CAPABILITIES = {
+    "measure_power", "meter_power", "measure_voltage", "measure_current", "measure_battery",
+    "measure_pressure", "measure_luminance", "measure_co2", "measure_pm25", "meter_water",
+    "meter_gas", "measure_humidity",
+}
+_DIRECT_ALARM_CAPABILITIES = {
+    "alarm_contact", "alarm_motion", "alarm_water", "alarm_smoke", "alarm_co", "alarm_heat",
+    "alarm_tamper", "alarm_battery", "alarm_generic",
+}
+
+
+def resolve_capability_watch(entities: list[dict[str, Any]], capability_id: str) -> CapabilityWatch:
+    """Finner hvilken entitet + Jinja-uttrykk en trigger/condition på `capability_id` skal lese.
+
+    Kaster `CapabilityError` hvis capability-en ikke finnes på enheten eller ikke (ennå) er
+    støttet som automasjons-mål - se "IKKE STØTTET ENNÅ" på enkelte capabilities under; disse
+    krever skalering (0..1-normalisering) i selve Jinja-uttrykket og er bevisst utelatt til de
+    faktisk trengs, fremfor å risikere en subtilt feil terskelverdi i en automasjon.
+    """
+    if capability_id == "onoff":
+        entity = _find_entity(entities, "light") or _find_entity(entities, "switch") or _find_entity(entities, "fan")
+        if entity is None:
+            raise CapabilityError("Fant ingen styrbar entitet for onoff")
+        entity_id = entity["entity_id"]
+        return CapabilityWatch(entity_id, "boolean", f"states('{entity_id}') == 'on'")
+
+    if capability_id == "locked":
+        entity = _find_entity(entities, "lock")
+        if entity is None:
+            raise CapabilityError("Fant ingen lock-entitet for locked")
+        entity_id = entity["entity_id"]
+        return CapabilityWatch(entity_id, "boolean", f"states('{entity_id}') == 'locked'")
+
+    if capability_id == "button":
+        entity = _find_entity(entities, "button")
+        if entity is None:
+            raise CapabilityError("Fant ingen button-entitet")
+        # Ingen meningsfull verdi å lese - kun "changed" (selve trykket) gir mening, se
+        # automation_compiler.py sin `changed`-comparator som ikke bruker value_template.
+        return CapabilityWatch(entity["entity_id"], "boolean", "true")
+
+    if capability_id in _DIRECT_ALARM_CAPABILITIES:
+        entity = _find_entity(entities, "binary_sensor")
+        if entity is None:
+            raise CapabilityError(f"Fant ingen binary_sensor-entitet for {capability_id}")
+        entity_id = entity["entity_id"]
+        return CapabilityWatch(entity_id, "boolean", f"states('{entity_id}') == 'on'")
+
+    if capability_id in _DIRECT_SENSOR_CAPABILITIES:
+        entity = _find_entity(entities, "sensor")
+        if entity is None:
+            raise CapabilityError(f"Fant ingen sensor-entitet for {capability_id}")
+        entity_id = entity["entity_id"]
+        return CapabilityWatch(entity_id, "number", f"states('{entity_id}') | float(0)")
+
+    if capability_id == "target_temperature":
+        entity = _find_entity(entities, "climate")
+        if entity is None:
+            raise CapabilityError("Fant ingen climate-entitet for target_temperature")
+        entity_id = entity["entity_id"]
+        return CapabilityWatch(entity_id, "number", f"state_attr('{entity_id}', 'temperature') | float(0)")
+
+    if capability_id == "measure_temperature":
+        # Kan komme fra en ren sensor (direkte state) eller en climate-entitet sin
+        # `current_temperature`-attributt - prøv sensor først, samme prioritet som
+        # `_find_entity` ellers ikke håndhever.
+        sensor_entity = _find_entity(entities, "sensor")
+        if sensor_entity is not None:
+            entity_id = sensor_entity["entity_id"]
+            return CapabilityWatch(entity_id, "number", f"states('{entity_id}') | float(0)")
+        climate_entity = _find_entity(entities, "climate")
+        if climate_entity is not None:
+            entity_id = climate_entity["entity_id"]
+            return CapabilityWatch(
+                entity_id, "number", f"state_attr('{entity_id}', 'current_temperature') | float(0)"
+            )
+        raise CapabilityError("Fant ingen entitet for measure_temperature")
+
+    if capability_id == "thermostat_mode":
+        entity = _find_entity(entities, "climate")
+        if entity is None:
+            raise CapabilityError("Fant ingen climate-entitet for thermostat_mode")
+        entity_id = entity["entity_id"]
+        # HVAC-modusen ligger rått i `state` for en climate-entitet (ikke en attributt) -
+        # oversett til vårt thermostat_mode-vokabular med samme mapping-tabell som lesing
+        # av capabilities_obj bruker, uttrykt som en Jinja-dict siden malen kjøres i HA, ikke
+        # i Python.
+        mapping_pairs = ", ".join(f"'{ha}': '{app}'" for ha, app in _HVAC_MODE_TO_THERMOSTAT_MODE.items())
+        return CapabilityWatch(
+            entity_id, "enum",
+            f"{{{mapping_pairs}}}.get(states('{entity_id}'), states('{entity_id}'))",
+        )
+
+    raise CapabilityError(
+        f"Capability '{capability_id}' er ikke støttet som automasjons-mål ennå "
+        "(krever skalert Jinja-uttrykk - se resolve_capability_watch)"
+    )
