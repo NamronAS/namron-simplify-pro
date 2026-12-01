@@ -15,7 +15,7 @@ from typing import Any
 import httpx
 import websockets
 
-from app.capabilities import build_capabilities, infer_device_class
+from app.capabilities import build_capabilities, infer_device_class, primary_entities
 
 logger = logging.getLogger("ha_client")
 
@@ -99,7 +99,9 @@ def _infer_device_type(device: dict[str, Any], entities: list[dict[str, Any]]) -
     som har en sensor-entitet ved siden av sin primære domene-entitet - se
     docs/api/capability-model-proposal.md i app-repoet).
     """
-    entity_domains = sorted({entity.get("entity_id", "").split(".", 1)[0] for entity in entities if entity.get("entity_id")})
+    entity_domains = sorted(
+        {entity.get("entity_id", "").split(".", 1)[0] for entity in primary_entities(entities) if entity.get("entity_id")}
+    )
     if "light" in entity_domains:
         return "light"
     if "switch" in entity_domains:
@@ -167,6 +169,9 @@ def build_device_payloads(
                     "state": state.get("state"),
                     "attributes": attrs,
                     "friendly_name": attrs.get("friendly_name") or entity.get("original_name"),
+                    # `config`/`diagnostic`/None - skiller innstillings-entiteter fra selve
+                    # enheten, se `capabilities.primary_entities`.
+                    "entity_category": entity.get("entity_category"),
                 }
             )
 
@@ -205,7 +210,7 @@ def build_device_payloads(
         # combo device reports the light's on/off state, not whichever entity sorts
         # first alphabetically.
         primary_state = None
-        for entity in entities:
+        for entity in primary_entities(entities):
             entity_id = str(entity.get("entity_id") or "")
             if entity_id.split(".", 1)[0] == device_type and entity.get("state") is not None:
                 primary_state = entity.get("state")

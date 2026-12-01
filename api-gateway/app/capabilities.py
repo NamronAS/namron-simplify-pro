@@ -337,6 +337,19 @@ def _build_fan_capabilities(attrs: dict[str, Any], state: str | None) -> dict[st
     return caps
 
 
+def primary_entities(entities: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Entitetene som representerer selve enheten - dvs. uten HA `entity_category`.
+
+    HA merker innstillinger (`config`) og driftsinfo (`diagnostic`) med `entity_category`.
+    Disse beskriver ikke hva enheten *er*: Namron-termostaten (4512795/4512796) har f.eks.
+    et dusin `switch.*`-entiteter for skjermelementer, frostvakt, ukeprogram osv. Tas de med,
+    blir termostaten klassifisert som bryter, og `onoff` kan treffe en innstillingsbryter.
+    Faller tilbake til alle entiteter hvis enheten bare har kategoriserte entiteter.
+    """
+    primary = [entity for entity in entities if not entity.get("entity_category")]
+    return primary or list(entities)
+
+
 def build_capabilities(entities: list[dict[str, Any]]) -> tuple[list[str], dict[str, dict[str, Any]]]:
     """Bygger `capabilities`/`capabilities_obj` for en enhet ut fra dens grupperte HA-entiteter.
 
@@ -346,7 +359,7 @@ def build_capabilities(entities: list[dict[str, Any]]) -> tuple[list[str], dict[
     """
     capabilities_obj: dict[str, dict[str, Any]] = {}
 
-    for entity in entities:
+    for entity in primary_entities(entities):
         entity_id = str(entity.get("entity_id") or "")
         domain = entity_id.split(".", 1)[0] if "." in entity_id else ""
         attrs = entity.get("attributes") if isinstance(entity.get("attributes"), dict) else {}
@@ -404,6 +417,7 @@ def resolve_capability_command(
 
     Kaster `CapabilityError` hvis capability-en ikke finnes på enheten eller ikke er skrivbar.
     """
+    entities = primary_entities(entities)
     if capability_id in {"onoff"}:
         entity = _find_entity(entities, "light") or _find_entity(entities, "switch") or _find_entity(entities, "fan")
         if entity is None:
@@ -573,6 +587,7 @@ def resolve_capability_watch(entities: list[dict[str, Any]], capability_id: str)
     krever skalering (0..1-normalisering) i selve Jinja-uttrykket og er bevisst utelatt til de
     faktisk trengs, fremfor å risikere en subtilt feil terskelverdi i en automasjon.
     """
+    entities = primary_entities(entities)
     if capability_id == "onoff":
         entity = _find_entity(entities, "light") or _find_entity(entities, "switch") or _find_entity(entities, "fan")
         if entity is None:
