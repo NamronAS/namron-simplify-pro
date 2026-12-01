@@ -21,6 +21,8 @@ services:
       - "8123:8123"
     volumes:
       - ./config:/config
+      # Egne ZHA-quirks (Namron Simplify). Krever `zha: custom_quirks_path:` i configuration.yaml
+      - ./zha_quirks/quirks:/config/custom_zha_quirks:ro
     environment:
       - TZ=Europe/Oslo
     depends_on:

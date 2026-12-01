@@ -127,3 +127,25 @@ git pull
 docker compose -f docker-compose.yml up -d --build
 
 Merk: --build trengs kun når api-gateway/-koden eller Dockerfile/requirements.txt har endret seg — for ren HA-konfigurasjonsendring holder det med up -d.
+
+## Del 7 – Egne ZHA-quirks (Namron Simplify)
+
+Quirks for Simplify-enheter ligger i [`zha_quirks/quirks/`](zha_quirks/quirks/) og monteres inn i HA-containeren som `/config/custom_zha_quirks` (se `docker-compose.yml`). ZHA må få beskjed om mappen i `config/configuration.yaml` (gitignored, så legg det inn manuelt på hver installasjon):
+
+```yaml
+zha:
+  custom_quirks_path: /config/custom_zha_quirks/
+```
+
+Etter endring i en quirk: start HA på nytt, og velg **Rekonfigurer** på enheten i ZHA hvis bindinger eller rapportering er endret.
+
+| Fil | Enhet |
+|---|---|
+| `namron_thermostat_4512795.py` | Simplify Termostat 16A, 4512795 (hvit) / 4512796 (sort) |
+
+Kjøre testene lokalt (Python 3.13):
+
+```bash
+python3.13 -m venv .venv-quirks && .venv-quirks/bin/pip install -r zha_quirks/requirements-dev.txt
+.venv-quirks/bin/python -m pytest zha_quirks/tests
+```

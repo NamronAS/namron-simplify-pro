@@ -29,6 +29,7 @@ Pågående fase: **Sprint 0 – Grunnmur** (tickets 0.1–0.9 fra implementering
 | **HA Core** | Automasjonsmotor, ZHA (Zigbee), BLE-integrasjon | kjører i Docker via `docker-compose.yml` |
 | **Drift & OTA** | Enhets-onboarding, OTA-agent, event-bus/telemetri | (ikke implementert ennå – Sprint 1-2) |
 | **CloudConnector** | Sky-grensesnitt, stubbet i nåværende fase | `api-gateway/app/cloud_connector.py` |
+| **ZHA-quirks** | Oversetter Namron-avvik fra ZCL til standard ZHA-entiteter (ZHA sin offisielle utvidelsesmekanisme, ikke custom integration) | `zha_quirks/quirks/` (montert som `/config/custom_zha_quirks`) |
 
 ---
 

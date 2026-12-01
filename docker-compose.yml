@@ -16,6 +16,8 @@ services:
     image: ghcr.io/home-assistant/home-assistant:stable
     volumes:
       - ./config:/config
+      # Egne ZHA-quirks (Namron Simplify). Krever `zha: custom_quirks_path:` i configuration.yaml
+      - ./zha_quirks/quirks:/config/custom_zha_quirks:ro
       - /run/dbus:/run/dbus:ro
       # Hele /dev, ikke bare en kopi ved oppstart: `privileged` alene gir kun enhetene som
       # fantes da containeren startet. Med /dev montert ser HA også en Zigbee-/BLE-dongle som

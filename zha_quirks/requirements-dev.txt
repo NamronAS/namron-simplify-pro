@@ -1,0 +1,5 @@
+# Kun for å kjøre quirk-testene lokalt. HA-containeren har sine egne versjoner;
+# hold disse i takt med det HA-imaget bruker (se `pip show zha-quirks` i containeren).
+zha==2.5.1
+zha-quirks==2.5.0
+pytest
