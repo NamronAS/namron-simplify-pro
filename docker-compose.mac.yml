@@ -43,5 +43,8 @@ services:
       # Mac: api-gateway og homeassistant er på samme docker-bridge, nå via service-navn.
       - HA_BASE_URL=http://homeassistant:8123
       - GATEWAY_DB_PATH=/app/data/gateway.db
+      # mDNS når ikke ut av docker-bridgen, og annonsen ville pekt på en intern container-IP.
+      # Test discovery på Pi (host-nettverk) eller kjør gatewayen direkte på Mac-en.
+      - DISCOVERY_ENABLED=false
     depends_on:
       - homeassistant

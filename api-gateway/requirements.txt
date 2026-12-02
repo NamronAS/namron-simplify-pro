@@ -9,3 +9,5 @@ passlib[bcrypt]==1.7.4
 bcrypt==4.0.1
 python-multipart==0.0.12
 websockets==13.1
+# Lokal oppdaging: annonserer gatewayen som _simplify._tcp (mDNS/DNS-SD), se app/discovery.py
+zeroconf==0.148.0

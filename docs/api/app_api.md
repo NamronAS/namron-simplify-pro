@@ -78,6 +78,55 @@ instead of relying on the caller.
   background/decision. Phase 1 (this section) covers local-only accounts; cloud accounts are a
   later *linking* of the same account id, not a separate model.
 
+## Local discovery
+
+The gateway advertises itself on the LAN with mDNS/DNS-SD so the app can find it without a cloud
+account and without the user typing an IP (`app/discovery.py`).
+
+- Service type: `_simplify._tcp`. Instance name: `Simplify Pro <CODE>`, where `<CODE>` is the last
+  four characters of the hardware serial (same code as on the label/QR). Host:
+  `simplify-pro-<code>.local`, port `8000` (the API Gateway, never HA).
+- TXT record:
+
+| Key | Example | Meaning |
+|---|---|---|
+| `v` | `1` | Discovery protocol version |
+| `id` | `inst_7f3a…` | `installation_id` - stable, unique per gateway, survives restarts/upgrades |
+| `st` | `new` / `ready` | `new` = no owner account yet (show "Set up"), `ready` = show "Log in" |
+| `api` | `1` | App API major version |
+| `md` | `simplify-pro-gw` | Model |
+
+- The advertisement is re-checked every 60 s (IP change, Ethernet/WiFi switch) and updated
+  immediately when the owner account is created (`st` goes `new` -> `ready`).
+- No personal data: the user-set system name, owner name and location are never advertised.
+
+### `GET /discovery`
+
+Unauthenticated. Same content as the TXT record plus `name`, `sw_version` and `port`. The app
+calls it to confirm an mDNS hit, or a manually entered IP, before showing anything to the user.
+
+### Expected app behaviour
+
+| Situation | App action |
+|---|---|
+| Known `installation_id` found (connected locally before) | Reconnect silently, no prompt. mDNS also fixes a changed DHCP address. |
+| Unknown gateway, `st=ready`, no active cloud/local session | Suggest "Simplify Pro found on this network - Log in" |
+| Unknown gateway, `st=new` | Suggest "New Simplify Pro found - Set up" (see trust note below) |
+| Several found | List them, known ones first |
+
+Platform notes: iOS needs `NSLocalNetworkUsageDescription` and `NSBonjourServices =
+["_simplify._tcp"]` in Info.plist, browse with `NWBrowser`, and should only start browsing on the
+"connect to system" screen (it triggers the Local Network permission prompt). On denial, fall back
+to QR or manual IP. Android: `NsdManager` (or a multicast library holding a `MulticastLock`).
+
+**Discovery is not trust.** Anything on the LAN can advertise `_simplify._tcp`. During first-time
+setup (`st=new`), claiming the gateway must require proof of physical access (QR with a short-lived
+setup token, or a button on the hub) - not yet implemented. Until then, `POST /accounts/setup` is
+first-come-first-served for anyone on the LAN.
+
+Disabled with `DISCOVERY_ENABLED=false` (set in `docker-compose.mac.yml`; the Pi compose uses
+`network_mode: host`, which mDNS needs). `GATEWAY_SERIAL` overrides the hardware serial.
+
 ## Accounts
 
 Local accounts (`app/accounts.py`), scoped to this gateway/system - no cloud dependency.

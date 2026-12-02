@@ -37,6 +37,9 @@ Endepunkter Flutter-appen bruker:
   GET  /systems/{id}/network/wifi/scan      – skann synlige WiFi-nett
   POST /systems/{id}/network/wifi/connect   – koble gatewayen til et WiFi-nett
   GET  /health              – helsesjekk (uautentisert, brukes av Docker/load balancer)
+  GET  /discovery           – lokal oppdaging: hvem er denne gatewayen, satt opp eller ny
+                               (uautentisert, samme innhold som mDNS-annonsen _simplify._tcp,
+                               se discovery.py)
 
 Interaktiv API-dokumentasjon: http://localhost:8000/docs
 OpenAPI-spec for Dart-klientgenerering: http://localhost:8000/openapi.json
@@ -46,6 +49,7 @@ Kjør i Docker: se docker-compose.yml / docker-compose.mac.yml
 """
 import logging
 import os
+from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
 from typing import Annotated, Any
 from uuid import uuid4
@@ -58,7 +62,7 @@ from pydantic import BaseModel, Field
 import app.automation_compiler as automation_compiler
 import app.ha_client as ha
 import app.network as network
-from app import accounts
+from app import accounts, discovery
 from app.auth import get_current_account, get_current_user, router as auth_router
 from app.automation_compiler import CompileContext, CompileError
 from app.capabilities import CapabilityError, resolve_capability_command
@@ -69,7 +73,37 @@ from app.state_store import state_store
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("main")
 
-app = FastAPI(title="Namron Simplify API Gateway", version="0.1.0")
+GATEWAY_VERSION = "0.1.0"
+
+
+def _discovery_info() -> discovery.DiscoveryInfo:
+    default_system = _list_systems()[0]
+    return discovery.build_info(
+        installation_id=state_store.get_or_create_installation_id(),
+        owner_exists=accounts.has_owner_account(default_system.id),
+        sw_version=GATEWAY_VERSION,
+        serial=_HARDWARE_SERIAL,
+        port=int(os.environ.get("GATEWAY_PORT", discovery.DEFAULT_PORT)),
+    )
+
+
+_HARDWARE_SERIAL = discovery.read_hardware_serial()
+discovery_advertiser = discovery.DiscoveryAdvertiser(_discovery_info)
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    if discovery.discovery_enabled():
+        await discovery_advertiser.start()
+    else:
+        logger.info("discovery disabled (DISCOVERY_ENABLED=false)")
+    try:
+        yield
+    finally:
+        await discovery_advertiser.stop()
+
+
+app = FastAPI(title="Namron Simplify API Gateway", version=GATEWAY_VERSION, lifespan=_lifespan)
 
 
 class UserProfile(BaseModel):
@@ -664,6 +698,15 @@ async def health() -> dict:
     return {"status": "ok"}
 
 
+@app.get("/discovery", response_model=discovery.DiscoveryInfo, tags=["meta"], operation_id="getDiscoveryInfo")
+async def get_discovery_info() -> discovery.DiscoveryInfo:
+    """Uautentisert. Lar appen bekrefte et mDNS-treff eller en manuelt inntastet IP før noe
+    vises for brukeren: hvilken installasjon dette er (`installation_id`), og om den er ny
+    (`state="new"`, vis «Sett opp») eller satt opp (`"ready"`, vis «Logg inn»). Inneholder
+    bevisst ingen persondata - se discovery.py."""
+    return _discovery_info()
+
+
 # ---------------------------------------------------------------------------
 # HA-proxy ruter – krever JWT
 # ---------------------------------------------------------------------------
@@ -1076,12 +1119,16 @@ async def setup_owner_account(body: accounts.OwnerSetupRequest) -> accounts.Acco
     med 409 hvis systemet allerede har en eierkonto. Dette er "fortsett uten konto"-flyten -
     appen kan settes opp fullt ut uten at noen cloud-konto noensinne er involvert."""
     default_system = _list_systems()[0]
-    return await accounts.create_owner_account(
+    created = await accounts.create_owner_account(
         system_id=default_system.id,
         username=body.username,
         password=body.password,
         display_name=body.display_name,
     )
+    # `st=new` -> `st=ready` i mDNS-annonsen med en gang, ikke først ved neste intervall -
+    # ellers kan en annen telefon på nettet fortsatt få «Sett opp» i opptil ett minutt.
+    await discovery_advertiser.refresh()
+    return created
 
 
 @app.get(

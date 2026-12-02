@@ -8,6 +8,7 @@ import json
 import os
 import sqlite3
 import threading
+import uuid
 from datetime import UTC, datetime, timedelta
 
 
@@ -174,6 +175,14 @@ class GatewayStateStore:
 
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_username ON accounts(username);
                 CREATE INDEX IF NOT EXISTS idx_accounts_system_id ON accounts(system_id);
+
+                -- Gateway-globale nøkkel/verdi-par som ikke hører til et bestemt system,
+                -- f.eks. `installation_id` (se `get_or_create_installation_id`).
+                CREATE TABLE IF NOT EXISTS gateway_meta (
+                  key TEXT PRIMARY KEY,
+                  value TEXT NOT NULL,
+                  updated_at TEXT NOT NULL
+                );
                 """
             )
             # `CREATE TABLE IF NOT EXISTS` above is a no-op against a database from before
@@ -208,6 +217,24 @@ class GatewayStateStore:
     @staticmethod
     def _now() -> str:
         return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+    def get_or_create_installation_id(self) -> str:
+        """Stabil, unik ID for denne gatewayen/installasjonen. Genereres én gang og overlever
+        omstart og oppgradering (ligger i gateway.db). Brukes av lokal oppdaging (discovery.py)
+        slik at appen kan kjenne igjen en gateway den har koblet til før, og er ment å være
+        samme `installation_id` som CloudConnector bruker når skyen kobles på - ikke
+        regenerer den. `system_id` (`system-primary`) er lik på alle gatewayer og kan ikke
+        brukes til dette."""
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT value FROM gateway_meta WHERE key = 'installation_id'").fetchone()
+            if row:
+                return row["value"]
+            installation_id = f"inst_{uuid.uuid4().hex}"
+            conn.execute(
+                "INSERT INTO gateway_meta (key, value, updated_at) VALUES ('installation_id', ?, ?)",
+                (installation_id, self._now()),
+            )
+            return installation_id
 
     def get_active_system(self, user_id: str) -> str | None:
         with self._lock, self._connect() as conn:
