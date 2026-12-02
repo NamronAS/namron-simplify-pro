@@ -68,6 +68,7 @@ from zhaquirks.builder import (
     UnitOfTime,
 )
 from zhaquirks.clusters import CustomCluster
+from zha.application.platforms.number import MinHeatSetpointLimit
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -406,7 +407,10 @@ class NamronThermostatCluster(CustomCluster, Thermostat):
         home_setpoint: Final = _mfg(0x8039, t.int16s)  # 0,1 °C
         curing_time: Final = _mfg(0x803A, t.int16s)  # dager
         sleep_setpoint: Final = _mfg(0x803B, t.int16s)  # 0,1 °C
-        floor_temperature_limit: Final = _mfg(0x803C, t.int16s)  # 0,1 °C
+        # 0,1 °C. Er 0 når gulvbeskyttelse (0x8046) er Av - under tillatt område, så
+        # API Gateway viser den som «ingen verdi». Ikke oversatt til None her: ZHA
+        # oppdaterer ikke entiteten på AttributeClearedEvent, så HA ville vist gammel verdi.
+        floor_temperature_limit: Final = _mfg(0x803C, t.int16s)
         idle_screen_on: Final = _mfg(0x803D, t.Bool)
         system_lock: Final = _mfg(0x803E, NamronOnOffEnum)
         schedule_enabled: Final = _mfg(0x803F, t.Bool)
@@ -415,7 +419,9 @@ class NamronThermostatCluster(CustomCluster, Thermostat):
         active_display_elements: Final = _mfg(ACTIVE_DISPLAY_ID, NamronDisplayElements)
         idle_display_elements: Final = _mfg(IDLE_DISPLAY_ID, NamronDisplayElements)
         theme: Final = _mfg(0x8044, NamronTheme)
-        hysteresis: Final = _mfg(0x8045, t.int16s)  # 0,1 °C
+        # 0,01 °C - IKKE 0,1 °C som dokumentasjonen sier: enheten rapporterer 50 når
+        # displayet viser 0,5 °C (verifisert på 4512795, 2026-12-01).
+        hysteresis: Final = _mfg(0x8045, t.int16s)
         floor_protection_type: Final = _mfg(0x8046, NamronFloorProtection)
         blinking_backlight: Final = _mfg(0x8047, NamronBlinkingBacklight)
         pin_set: Final = _mfg(0x8051, t.uint32_t)
@@ -955,6 +961,22 @@ class NamronUserInterfaceCluster(CustomCluster, UserInterface):
 _TH_ID = NamronThermostatCluster.cluster_id
 A = NamronThermostatCluster.AttributeDefs
 
+# Gyldig område for nedre temperaturgrense (0x0005), fra enhetens meny.
+MIN_SETPOINT_LIMIT_RANGE: Final = (5, 40)
+
+
+class NamronMinHeatSetpointLimit(MinHeatSetpointLimit):
+    """ZHA sin nedre settpunktgrense med Namron sitt faste område (5-40 °C).
+
+    ZHA henter grensene fra 0x0003 (Abs Min Heat) og 0x0006 (Max Heat), som termostaten
+    ikke har - da blir området -273,15 til 327,67 °C. Erstattes i stedet for å fjernes,
+    så unique_id (og dermed HA-entiteten og appens setting-id) beholdes.
+    """
+
+    def recompute_capabilities(self) -> None:
+        super().recompute_capabilities()
+        self._attr_native_min_value, self._attr_native_max_value = MIN_SETPOINT_LIMIT_RANGE
+
 
 def _temp_number(
     builder: QuirkBuilder,
@@ -999,6 +1021,12 @@ namron_thermostat = (
         endpoint_id=1,
         cluster_id=_TH_ID,
         unique_id_suffix="setpoint_change_source_timestamp",
+    )
+    .replaces_entity(
+        MinHeatSetpointLimit,
+        NamronMinHeatSetpointLimit,
+        endpoint_id=1,
+        cluster_id=_TH_ID,
     )
     # Norske navn på ZHA sine egne entiteter. Egen translation_key gjør at HA bruker
     # fallback_name i stedet for sin (engelske) tekst.
@@ -1118,7 +1146,7 @@ for _attr, _min, _max, _step, _mult, _key, _name in (
         5, 40, 0.5, 0.01,
         "namron_max_heat_setpoint_limit", "Øvre temperaturgrense",
     ),
-    (A.hysteresis, 0.5, 5, 0.5, 0.1, "hysteresis", "Hysterese"),
+    (A.hysteresis, 0.5, 5, 0.5, 0.01, "hysteresis", "Hysterese"),
     (
         A.floor_temperature_limit,
         25, 40, 0.5, 0.1,
@@ -1256,7 +1284,7 @@ for _state, _state_name, _disabled in (
         max_value=100,
         step=10,
         unit=PERCENTAGE,
-        initially_disabled=True,
+        # Aktiv som standard: appen viser dette som %-velger i effektregulator-modus.
         translation_key="regulator_percentage",
         fallback_name="Effektregulator: nivå",
     )

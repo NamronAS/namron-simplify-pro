@@ -515,11 +515,25 @@ def test_rarely_used_entities_disabled_by_default():
     assert meta["work_mode"] is False
     assert meta["display_active_time"] is False
     assert meta["home_setpoint"] is False
+    # Appens %-velger i effektregulator-modus skriver til denne
+    assert meta["regulator_percentage"] is False
 
 
 def test_norwegian_option_labels():
     assert quirk.NamronControlMode(0x01).name == "Effektregulator"
     assert quirk.NamronTheme(0x00).name == "Mørk"
+
+
+def test_hysteresis_is_hundredths_of_a_degree():
+    # Enheten rapporterer 50 når displayet viser 0,5 °C (avvik fra dokumentasjonen)
+    meta = {
+        m.translation_key: m
+        for m in quirk.namron_thermostat.entity_metadata
+        if getattr(m, "translation_key", None) == "hysteresis"
+    }
+    assert meta["hysteresis"].multiplier == 0.01
+    assert (meta["hysteresis"].min, meta["hysteresis"].max) == (0.5, 5)
+
 
 
 def test_local_temperature_is_a_measurement_sensor():
@@ -534,3 +548,15 @@ def test_local_temperature_is_a_measurement_sensor():
     assert meta.state_class == "measurement"
     assert meta.device_class == "temperature"
 
+
+def test_min_setpoint_limit_has_namron_range():
+    # ZHA sin MinHeatSetpointLimit gir -273..327 uten 0x0003/0x0006 - erstattes med 5-40
+    from zha.application.platforms.number import MinHeatSetpointLimit
+
+    replaced = quirk.namron_thermostat.replaced_entities
+    assert any(
+        r.base_cls is MinHeatSetpointLimit
+        and r.entity_cls is quirk.NamronMinHeatSetpointLimit
+        for r in replaced
+    )
+    assert quirk.MIN_SETPOINT_LIMIT_RANGE == (5, 40)

@@ -28,10 +28,18 @@ Kanalvelgeren bak (1/2/3 kanaler), verifisert 2026-12-02 med 1, 2 og 3 kanaler:
   alle moduser, så quirken trenger ikke kjenne modusen.
 - Ulempe: ZHA viser triggere for alle seks knapper uansett modus. Antall kanaler kan
   ikke leses over Zigbee. TODO: spør leverandøren om en attributt for dette.
+  NB (2026-12-02): paret med 2 kanaler viste ZHA-signaturen bare endepunkt 1 og 2, så
+  antall endepunkter med utgående On/Off ser ut til å følge kanalvalget. Gatewayen bruker
+  det til å tegne bryteren. TODO: verifiser med 1 og 3 kanaler.
+
+Direkte binding (bryter -> lys/relé uten hub): felles bindingskø i namron_binding.py. Hver
+kanal (endepunkt) bindes til gatewayens kanalgruppe med On/Off og Level.
 """
 
 from __future__ import annotations
 
+import importlib.util
+from pathlib import Path
 from typing import Any, Final
 
 import zigpy.types as t
@@ -39,7 +47,9 @@ from zigpy.zcl import foundation
 from zigpy.zcl.foundation import BaseCommandDefs
 
 from zhaquirks.builder import QuirkBuilder
+from zhaquirks.builder import EntityType
 from zhaquirks.clusters import CustomCluster
+from zhaquirks.device import CustomZigpyDevice
 from zhaquirks.const import (
     BUTTON,
     BUTTON_1,
@@ -57,6 +67,19 @@ from zhaquirks.const import (
     SHORT_PRESS,
     ZHA_SEND_EVENT,
 )
+
+
+def _load_binding_module() -> Any:
+    """namron_binding.py i samme mappe, lastet via filsti: ZHA laster custom quirks som løse
+    moduler (ikke en pakke), så vanlig import av en nabofil er ikke pålitelig."""
+    path = Path(__file__).with_name("namron_binding.py")
+    spec = importlib.util.spec_from_file_location(f"{__name__}_namron_binding", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_binding = _load_binding_module()
 
 NAMRON_MANUFACTURER = "Namron AS"
 
@@ -98,12 +121,17 @@ BUTTON_MAPPING: Final = {
 }
 
 
-class NamronRemoteCluster(CustomCluster):
-    """Privat cluster 0xE004: knappehendelser som zha_event."""
+class NamronRemoteCluster(_binding.BindingQueueMixin, CustomCluster):
+    """Privat cluster 0xE004: knappehendelser som zha_event + bindingskø for alle kanaler."""
 
     name: str = "Namron Private Remote Cluster"
     cluster_id: t.uint16_t = 0xE004
     ep_attribute: str = "namron_private_remote"
+
+    BINDING_CLUSTER_IDS = (_binding.ON_OFF, _binding.LEVEL)
+
+    class AttributeDefs(_binding.BindingAttributeDefs):
+        """Bare de lokale bindingsattributtene (leverandørens 0x0000/0x0001 brukes ikke)."""
 
     class ClientCommandDefs(BaseCommandDefs):
         """Kommandoer fra bryteren."""
@@ -139,10 +167,22 @@ class NamronRemoteCluster(CustomCluster):
         )
 
 
+class NamronRemoteDevice(CustomZigpyDevice):
+    """Sender bindingskøen når bryteren sender noe (= den er våken)."""
+
+    def packet_received(self, packet: Any) -> None:
+        super().packet_received(packet)
+        _binding.notify_awake(self)
+
+
+_E004 = NamronRemoteCluster.cluster_id
+_A = NamronRemoteCluster.AttributeDefs
+
 namron_remote = (
     QuirkBuilder(NAMRON_MANUFACTURER, "4512793")  # hvit
     .applies_to(NAMRON_MANUFACTURER, "4512794")  # sort
     .friendly_name(manufacturer="Namron", model="Simplify trådløs bryter")
+    .zigpy_device_class(NamronRemoteDevice)
     .replaces(NamronRemoteCluster, endpoint_id=1)
     .device_automation_triggers(
         {
@@ -154,5 +194,15 @@ namron_remote = (
             for button in BUTTON_MAPPING.values()
         }
     )
-    .add_to_registry()
+    .sensor(
+        _A.binding_state.name, _E004, entity_type=EntityType.DIAGNOSTIC,
+        attribute_converter=_binding.bindings_sensor_text,
+        translation_key="bindings", fallback_name="Direkte bindinger",
+    )
+    .sensor(
+        _A.binding_error.name, _E004, entity_type=EntityType.DIAGNOSTIC,
+        attribute_converter=_binding.binding_error_text,
+        translation_key="binding_error", fallback_name="Bindingsfeil",
+    )
 )
+namron_remote.add_to_registry()

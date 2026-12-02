@@ -9,6 +9,7 @@ Flutter-appen ser aldri HA-interne ID-er eller token.
 import json
 import logging
 import os
+from collections.abc import AsyncIterator
 from datetime import UTC, date, datetime
 from typing import Any
 
@@ -53,7 +54,14 @@ class HACommandError(RuntimeError):
     """Reist når HA selv svarer `success: false` på en WebSocket-kommando (f.eks. et
     registry-kall mot en id som ikke lenger finnes). Kallere som allerede har verifisert at
     id-en finnes (via en fersk liste) bør normalt aldri se denne - den er et sikkerhetsnett,
-    ikke den primære 404-kilden main.py baserer seg på."""
+    ikke den primære 404-kilden main.py baserer seg på.
+
+    `code` er HA sin feilkode (`unknown_command`, `not_found`, `invalid_format`, ...) når HA
+    oppga en - f.eks. `unknown_command` for `zha/...`-kommandoer når ZHA ikke er satt opp."""
+
+    def __init__(self, message: str, code: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 async def _ws_command(message_type: str, **params: Any) -> Any:
@@ -74,13 +82,55 @@ async def _ws_command(message_type: str, **params: Any) -> Any:
             await ws.send(json.dumps({"id": 1, "type": message_type, **params}))
             result_msg = json.loads(await ws.recv())
             if not result_msg.get("success", True):
-                raise HACommandError(str(result_msg.get("error")))
+                error = result_msg.get("error") or {}
+                raise HACommandError(str(error), code=error.get("code") if isinstance(error, dict) else None)
             return result_msg.get("result")
     except HACommandError:
         raise
     except Exception as exc:
         logger.error("HA WebSocket-kommando feilet [%s]: %s", message_type, exc)
         raise
+
+
+async def zha_permit_events(duration: int) -> AsyncIterator[dict[str, Any]]:
+    """
+    Åpner Zigbee-nettverket for nye enheter via ZHA sin egen WebSocket-kommando
+    `zha/devices/permit` (samme kall som HA-frontendens «Legg til enhet»), og gir videre
+    ZHA sine paringshendelser så lenge kalleren itererer.
+
+    `zha/devices/permit` er en subscription: HA svarer med `result` når koordinatoren har
+    åpnet for join, og sender deretter `event`-meldinger med `{"type": "device_joined" |
+    "raw_device_initialized" | "device_fully_initialized" | "log_output" | ..., "device_info":
+    {...}}` til tilkoblingen lukkes. Generatoren gir først `{"type": "permit_started"}` når
+    `result` kommer, deretter hver hendelse uendret. Å lukke generatoren (eller avbryte
+    tasken) lukker WebSocket-en, som får HA til å fjerne lytteren og slå av ZHA sin
+    debug-modus - men den lukker IKKE selve join-vinduet på radioen; se `close_zha_permit`.
+
+    Reiser `HACommandError` (typisk `code == "unknown_command"` når ZHA ikke er satt opp).
+    """
+    ws_url = _HA_BASE_URL.replace("http://", "ws://").replace("https://", "wss://")
+    ws_url = f"{ws_url}/api/websocket"
+    async with websockets.connect(ws_url, open_timeout=5) as ws:
+        await ws.recv()  # auth_required
+        await ws.send(json.dumps({"type": "auth", "access_token": _HA_TOKEN}))
+        auth_msg = json.loads(await ws.recv())
+        if auth_msg.get("type") != "auth_ok":
+            raise RuntimeError(f"HA WebSocket-autentisering feilet: {auth_msg}")
+        await ws.send(json.dumps({"id": 1, "type": "zha/devices/permit", "duration": duration}))
+        async for raw in ws:
+            msg = json.loads(raw)
+            if msg.get("type") == "result":
+                if not msg.get("success", True):
+                    error = msg.get("error") or {}
+                    raise HACommandError(str(error), code=error.get("code") if isinstance(error, dict) else None)
+                yield {"type": "permit_started"}
+            elif msg.get("type") == "event":
+                yield msg.get("event") or {}
+
+
+async def close_zha_permit() -> None:
+    """Lukker Zigbee-nettverket for join umiddelbart (`zha.permit` med `duration: 0`)."""
+    await call_service("zha", "permit", {"duration": 0})
 
 
 async def _ws_query(message_type: str) -> list:
@@ -223,6 +273,17 @@ def build_device_payloads(
         # `remove_device_config_entry`). Not otherwise meaningful to the app - HA-internal
         # integration bookkeeping, not something the UI should render.
         device_payload["_config_entries"] = list(device.get("config_entries") or [])
+        # Internal-only (stripped by `_public_device`): the device's Zigbee IEEE address if it
+        # belongs to ZHA. ZHA doesn't support HA's generic per-config-entry device removal, so
+        # `DELETE .../devices/{id}` removes ZHA devices through `zha.remove` instead.
+        device_payload["_zha_ieee"] = next(
+            (
+                identifier[1]
+                for identifier in device.get("identifiers") or []
+                if len(identifier) == 2 and identifier[0] == "zha"
+            ),
+            None,
+        )
         device_payload["entity_count"] = len(entities)
         device_type = _infer_device_type(device_payload, entities)
         device_payload["device_type"] = device_type
@@ -290,6 +351,11 @@ def build_device_payloads(
         device_payload["settings"] = build_settings(entities)
         device_payload["wake_hint"] = wake_hint_for(device.get("model"))
         device_payload["sync_error"] = sync_error_for(entities)
+        # Bryter med bindingskø i quirken (diagnostikk-sensoren `bindings`): appen viser
+        # bryterbildet med kanaler og direkte binding, se switch_bindings.py.
+        device_payload["supports_binding"] = bool(device_payload["_zha_ieee"]) and any(
+            entity.get("translation_key") == "bindings" for entity in entities
+        )
 
         payload.append(device_payload)
 
@@ -437,6 +503,19 @@ async def update_device(device_id: str, fields: dict[str, Any]) -> dict:
     return await _ws_command("config/device_registry/update", device_id=device_id, **fields)
 
 
+async def get_entity_registry() -> list:
+    """Hele entity-registeret (`config/entity_registry/list`), med `unique_id`. Internt for
+    gatewayen (erstatt enhet) - går aldri ut til appen."""
+    return await _ws_query("config/entity_registry/list")
+
+
+async def update_entity(entity_id: str, **fields: Any) -> dict:
+    """`config/entity_registry/update`. `new_entity_id` gir entiteten ny entity_id - recorderen
+    flytter historikken med, eller (hvis målet allerede har historikk) fortsetter på den.
+    Reiser `HACommandError` hvis entity_id-en er i bruk."""
+    return await _ws_command("config/entity_registry/update", entity_id=entity_id, **fields) or {}
+
+
 async def remove_device_config_entry(device_id: str, config_entry_id: str) -> Any:
     """Fjerner én config-entry-tilknytning fra en enhet (`config/device_registry/
     remove_config_entry`) - samme kommando HA sin egen frontend kaller, én gang per
@@ -449,6 +528,86 @@ async def remove_device_config_entry(device_id: str, config_entry_id: str) -> An
         "config/device_registry/remove_config_entry",
         device_id=device_id,
         config_entry_id=config_entry_id,
+    )
+
+
+async def get_zha_device(ieee: str) -> dict:
+    """ZHA sin egen info om én enhet (`zha/device`) - bl.a. `active_coordinator`."""
+    return await _ws_command("zha/device", ieee=ieee) or {}
+
+
+async def remove_zha_device(ieee: str) -> None:
+    """
+    Fjerner en enhet fra Zigbee-nettverket via ZHA (`zha.remove`, samme som «Fjern» i HA sin
+    ZHA-enhetsside): zigpy sender ZDO Leave til enheten og sletter den fra nettverksdatabasen,
+    og ZHA fjerner den deretter fra HA sitt DeviceRegistry (asynkront, rett etterpå).
+    Sendes som `call_service` over WebSocket i stedet for REST, fordi kallet kan bruke
+    lengre tid enn REST-klientens 10 s timeout.
+    """
+    await _ws_command("call_service", domain="zha", service="remove", service_data={"ieee": ieee})
+
+
+# ---------------------------------------------------------------------------
+# Zigbee-grupper og direkte binding (se switch_bindings.py). Bare ZHA sitt offentlige
+# WebSocket-API og `zha.set_zigbee_cluster_attribute` - ingen HA-interne objekter.
+# ---------------------------------------------------------------------------
+
+async def get_zha_devices() -> list:
+    """Alle ZHA-enheter med signatur (endepunkter og clustre) - `zha/devices`."""
+    return await _ws_command("zha/devices") or []
+
+
+async def get_zha_groups() -> list:
+    """Alle Zigbee-grupper med medlemmer (`zha/groups`). Medlemmer: `{endpoint_id, device:
+    {ieee, device_reg_id, ...}}`. zigpy registrerer et medlem først når enheten har svart
+    SUCCESS på Add Group, så listen viser hva enhetene faktisk har lagret."""
+    return await _ws_command("zha/groups") or []
+
+
+async def get_zha_group(group_id: int) -> dict:
+    return await _ws_command("zha/group", group_id=group_id) or {}
+
+
+async def create_zha_group(name: str, members: list[dict[str, Any]] | None = None) -> dict:
+    """Ny Zigbee-gruppe (`zha/group/add`). ZHA velger ledig gruppe-ID. `members`:
+    `[{ieee, endpoint_id}]`. Navnet må være unikt i ZHA og kan ikke endres senere."""
+    params: dict[str, Any] = {"group_name": name}
+    if members:
+        params["members"] = members
+    return await _ws_command("zha/group/add", **params) or {}
+
+
+async def remove_zha_groups(group_ids: list[int]) -> None:
+    """Sletter grupper (`zha/group/remove`) - ZHA sender Remove Group til medlemmene."""
+    await _ws_command("zha/group/remove", group_ids=group_ids)
+
+
+async def add_zha_group_members(group_id: int, members: list[dict[str, Any]]) -> dict:
+    return await _ws_command("zha/group/members/add", group_id=group_id, members=members) or {}
+
+
+async def remove_zha_group_members(group_id: int, members: list[dict[str, Any]]) -> dict:
+    return await _ws_command("zha/group/members/remove", group_id=group_id, members=members) or {}
+
+
+async def set_zha_cluster_attribute(
+    ieee: str, endpoint_id: int, cluster_id: int, attribute: int, value: Any
+) -> None:
+    """Skriver en clusterattributt via `zha.set_zigbee_cluster_attribute` (samme som HA sin
+    «Administrer Zigbee-enhet»). Brukes for quirkenes lokale attributter, som aldri går på
+    lufta - f.eks. bindingskøen i Namron-bryterne."""
+    await _ws_command(
+        "call_service",
+        domain="zha",
+        service="set_zigbee_cluster_attribute",
+        service_data={
+            "ieee": ieee,
+            "endpoint_id": endpoint_id,
+            "cluster_id": cluster_id,
+            "cluster_type": "in",
+            "attribute": attribute,
+            "value": value,
+        },
     )
 
 

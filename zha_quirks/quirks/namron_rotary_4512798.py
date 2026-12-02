@@ -58,12 +58,18 @@ Vribryteren er en sovende batterienhet. En skriving mens den sover feiler etter 
 - Status eksponeres som to diagnostikk-sensorer med reserverte id-er som gatewayen
   forstår: `pending_settings` (kommaseparerte setting-id-er, ellers «ingen») og
   `sync_error` (feiltekst, ellers «ingen»).
+
+Direkte binding (bryter -> lys uten hub): felles bindingskø i namron_binding.py. Vribryteren
+bindes til gatewayens kanalgruppe med On/Off, Level og Color (fargetemperatur), så den styrer
+lysstyrke og fargetemperatur direkte. Lamper uten fargetemperatur ignorerer Color-kommandoene.
 """
 
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import logging
+from pathlib import Path
 from typing import Any, Final
 
 import zigpy.types as t
@@ -95,6 +101,19 @@ from zhaquirks.const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _load_binding_module() -> Any:
+    """namron_binding.py i samme mappe, lastet via filsti: ZHA laster custom quirks som løse
+    moduler (ikke en pakke), så vanlig import av en nabofil er ikke pålitelig."""
+    path = Path(__file__).with_name("namron_binding.py")
+    spec = importlib.util.spec_from_file_location(f"{__name__}_namron_binding", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_binding = _load_binding_module()
 
 NAMRON_MANUFACTURER = "Namron AS"
 
@@ -201,15 +220,18 @@ PRESS_TYPES: Final = {
 }
 
 
-class NamronRotaryCluster(CustomCluster):
-    """Privat cluster 0xE004: knappehendelser + innstillinger for vribryteren."""
+class NamronRotaryCluster(_binding.BindingQueueMixin, CustomCluster):
+    """Privat cluster 0xE004: knappehendelser + innstillinger + bindingskø for vribryteren."""
+
+    # Kanalgruppen styres med av/på, lysstyrke og fargetemperatur
+    BINDING_CLUSTER_IDS = (_binding.ON_OFF, _binding.LEVEL, _binding.COLOR)
 
     name: str = "Namron Private Remote Cluster"
     cluster_id: t.uint16_t = 0xE004
     ep_attribute: str = "namron_private_remote"
 
-    class AttributeDefs(foundation.BaseAttributeDefs):
-        """Attributter fra leverandørens oversikt (alle lagres i NVM)."""
+    class AttributeDefs(_binding.BindingAttributeDefs):
+        """Attributter fra leverandørens oversikt (alle lagres i NVM) + lokale bindingsattributter."""
 
         button_number: Final = ZCLAttributeDef(id=0x0000, type=t.uint8_t, access="r")
         button_support_action: Final = ZCLAttributeDef(
@@ -454,7 +476,7 @@ class NamronRotaryCluster(CustomCluster):
 
 
 class NamronSleepyRemoteDevice(CustomZigpyDevice):
-    """Tømmer skrivekøen på 0xE004 når enheten sender noe (= den er våken)."""
+    """Tømmer skrivekøen og bindingskøen på 0xE004 når enheten sender noe (= den er våken)."""
 
     def packet_received(self, packet: Any) -> None:
         super().packet_received(packet)
@@ -462,6 +484,7 @@ class NamronSleepyRemoteDevice(CustomZigpyDevice):
         cluster = endpoint.in_clusters.get(0xE004) if endpoint is not None else None
         if isinstance(cluster, NamronRotaryCluster):
             cluster.device_awake()
+        _binding.notify_awake(self)
 
 
 def _rotation_trigger(command: str, cluster_id: int, step_mode: int) -> dict[str, Any]:
@@ -540,5 +563,13 @@ namron_rotary = namron_rotary.sensor(
     _A.sync_error.name, _E004, entity_type=EntityType.DIAGNOSTIC,
     attribute_converter=sync_error_text,
     translation_key="sync_error", fallback_name="Synkfeil",
+).sensor(
+    _A.binding_state.name, _E004, entity_type=EntityType.DIAGNOSTIC,
+    attribute_converter=_binding.bindings_sensor_text,
+    translation_key="bindings", fallback_name="Direkte bindinger",
+).sensor(
+    _A.binding_error.name, _E004, entity_type=EntityType.DIAGNOSTIC,
+    attribute_converter=_binding.binding_error_text,
+    translation_key="binding_error", fallback_name="Bindingsfeil",
 )
 namron_rotary.add_to_registry()

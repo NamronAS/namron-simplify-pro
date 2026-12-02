@@ -59,6 +59,9 @@ _WAKE_HINTS: dict[str, str] = {
 _PENDING_SETTINGS_ID = "pending_settings"
 _SYNC_ERROR_ID = "sync_error"
 _SYNC_STATUS_IDS = {_PENDING_SETTINGS_ID, _SYNC_ERROR_ID}
+# Bindingsstatus fra bryternes bindingskø (namron_binding.py) - vises i bryterbildet via
+# `.../bindings`, aldri som innstillinger. Se switch_bindings.py.
+_BINDING_STATUS_IDS = {"bindings", "binding_error"}
 _NO_SYNC_VALUE = {"", "ingen", "unknown", "unavailable", None}
 
 
@@ -138,6 +141,8 @@ def _setting_entities(
             continue
         base = str(entity.get("translation_key") or _slug(_title(entity)))
         if base in _SYNC_STATUS_IDS and not include_sync_status:
+            continue
+        if base in _BINDING_STATUS_IDS:
             continue
         setting_id, n = base, 2
         while setting_id in used:

@@ -15,3 +15,4 @@ measurements/
 
 # Lokal SQLite fra kjøring utenfor Docker (GATEWAY_DB_PATH)
 /data/*.db
+.venv-quirks/

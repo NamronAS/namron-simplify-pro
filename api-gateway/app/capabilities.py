@@ -58,6 +58,7 @@ _TITLES: dict[str, str] = {
     "regulator_level": "Effektnivå",
     "measure_temperature": "Måletemperatur",
     "thermostat_mode": "Driftsmodus",
+    "thermostat_action": "Status",
     "measure_humidity": "Luftfuktighet",
     "measure_power": "Effekt",
     "meter_power": "Forbruk",
@@ -190,6 +191,22 @@ _HVAC_MODE_TO_THERMOSTAT_MODE = {
 _THERMOSTAT_MODE_TO_HVAC_MODE = {v: k for k, v in reversed(_HVAC_MODE_TO_THERMOSTAT_MODE.items())}
 _THERMOSTAT_MODE_TO_HVAC_MODE.setdefault("fan", "fan_only")
 
+# HA sin `hvac_action` (hva termostaten faktisk gjør nå - fra reléstatus, ikke et gjett ut fra
+# rom- og måltemperatur) -> lesbar `thermostat_action`. Ukjente HA-verdier (drying, fan,
+# preheating, defrosting) havner i `idle`.
+_HVAC_ACTION_TO_THERMOSTAT_ACTION = {
+    "heating": "heating",
+    "cooling": "cooling",
+    "idle": "idle",
+    "off": "off",
+}
+_THERMOSTAT_ACTION_TITLES = {
+    "heating": "Varmer",
+    "cooling": "Kjøler",
+    "idle": "Hviler",
+    "off": "Av",
+}
+
 _THERMOSTAT_MODE_TITLES = {
     "off": "Av",
     "heat": "Varme",
@@ -297,6 +314,14 @@ def _build_climate_capabilities(attrs: dict[str, Any], state: str | None) -> dic
         "thermostat_mode", _HVAC_MODE_TO_THERMOSTAT_MODE.get(state or "", state), type_="enum",
         setable=True, ui_component="picker", options=options or None,
     )
+
+    # Bare når integrasjonen rapporterer den - appen faller ellers tilbake på eget estimat.
+    hvac_action = attrs.get("hvac_action")
+    if hvac_action is not None:
+        caps["thermostat_action"] = _cap(
+            "thermostat_action", _HVAC_ACTION_TO_THERMOSTAT_ACTION.get(str(hvac_action), "idle"),
+            type_="enum", options=[{"id": k, "title": v} for k, v in _THERMOSTAT_ACTION_TITLES.items()],
+        )
 
     humidity = _to_float(attrs.get("current_humidity"))
     if humidity is not None:
@@ -456,6 +481,20 @@ def build_capabilities(entities: list[dict[str, Any]]) -> tuple[list[str], dict[
     if "button" not in capabilities_obj and _find_identify_button(entities) is not None:
         capabilities_obj["button"] = _cap("button", None, type_="boolean", getable=False, setable=True, ui_component="button")
 
+    # Batteri og sabotasje merker ZHA som `diagnostic`, så de faller utenfor `primary_entities`
+    # - men for en batteridrevet sensor er de en del av hva appen skal vise og automatisere på.
+    for entity in entities:
+        if not entity.get("entity_category"):
+            continue
+        capability_id = _capability_for_entity(entity)
+        if capability_id not in _STATUS_CAPABILITIES or capability_id in capabilities_obj:
+            continue
+        state = entity.get("state")
+        if capability_id == "measure_battery":
+            capabilities_obj[capability_id] = _cap(capability_id, _to_float(state), type_="number", unit="%")
+        else:
+            capabilities_obj[capability_id] = _cap(capability_id, state == "on", type_="boolean")
+
     # Finnes bare når termostaten står i effektregulator-modus - tilstedeværelsen er selve
     # signalet til appen om å vise %-velger i stedet for temperaturvelger.
     if "target_temperature" in capabilities_obj:
@@ -474,6 +513,46 @@ def _find_entity(entities: list[dict[str, Any]], domain: str) -> dict[str, Any] 
     for entity in entities:
         entity_id = str(entity.get("entity_id") or "")
         if entity_id.split(".", 1)[0] == domain:
+            return entity
+    return None
+
+
+# Statusverdier som ZHA merker `diagnostic`, men som appen likevel skal vise/automatisere på.
+_STATUS_CAPABILITIES = frozenset({"measure_battery", "alarm_tamper", "alarm_battery"})
+
+
+def _capability_for_entity(entity: dict[str, Any]) -> str | None:
+    """Capability-id en sensor/binary_sensor-entitet gir, ut fra `device_class`."""
+    entity_id = str(entity.get("entity_id") or "")
+    domain = entity_id.split(".", 1)[0] if "." in entity_id else ""
+    attrs = entity.get("attributes") if isinstance(entity.get("attributes"), dict) else {}
+    device_class = attrs.get("device_class") or entity.get("device_class")
+    if domain == "sensor":
+        mapped = _SENSOR_DEVICE_CLASS_MAP.get(device_class or "")
+        return mapped[0] if mapped else None
+    if domain == "binary_sensor":
+        return _BINARY_SENSOR_DEVICE_CLASS_MAP.get(device_class or "", "alarm_generic")
+    return None
+
+
+def _find_capability_entity(
+    entities: list[dict[str, Any]], all_entities: list[dict[str, Any]], domain: str, capability_id: str
+) -> dict[str, Any] | None:
+    """Entiteten som faktisk gir `capability_id` - ikke bare første entitet i domenet.
+
+    En temp/fukt-sensor har to `sensor.*`, en dørsensor har kontakt + sabotasje som
+    `binary_sensor.*`. Statusverdier (batteri/sabotasje) letes etter også blant
+    diagnostikk-entitetene. Faller tilbake til første entitet i domenet uten `device_class`
+    (eldre/ukjente enheter), aldri til en entitet som beviselig gir noe annet.
+    """
+    pool = all_entities if capability_id in _STATUS_CAPABILITIES else entities
+    candidates = [e for e in pool if str(e.get("entity_id") or "").split(".", 1)[0] == domain]
+    for entity in candidates:
+        if _capability_for_entity(entity) == capability_id:
+            return entity
+    for entity in candidates:
+        attrs = entity.get("attributes") if isinstance(entity.get("attributes"), dict) else {}
+        if not (attrs.get("device_class") or entity.get("device_class")):
             return entity
     return None
 
@@ -698,14 +777,14 @@ def resolve_capability_watch(entities: list[dict[str, Any]], capability_id: str)
         return CapabilityWatch(entity["entity_id"], "boolean", "true")
 
     if capability_id in _DIRECT_ALARM_CAPABILITIES:
-        entity = _find_entity(entities, "binary_sensor")
+        entity = _find_capability_entity(entities, all_entities, "binary_sensor", capability_id)
         if entity is None:
             raise CapabilityError(f"Fant ingen binary_sensor-entitet for {capability_id}")
         entity_id = entity["entity_id"]
         return CapabilityWatch(entity_id, "boolean", f"states('{entity_id}') == 'on'")
 
     if capability_id in _DIRECT_SENSOR_CAPABILITIES:
-        entity = _find_entity(entities, "sensor")
+        entity = _find_capability_entity(entities, all_entities, "sensor", capability_id)
         if entity is None:
             raise CapabilityError(f"Fant ingen sensor-entitet for {capability_id}")
         entity_id = entity["entity_id"]
@@ -720,9 +799,9 @@ def resolve_capability_watch(entities: list[dict[str, Any]], capability_id: str)
 
     if capability_id == "measure_temperature":
         # Kan komme fra en ren sensor (direkte state) eller en climate-entitet sin
-        # `current_temperature`-attributt - prøv sensor først, samme prioritet som
+        # `current_temperature`-attributt - prøv temperatursensor først, samme prioritet som
         # `_find_entity` ellers ikke håndhever.
-        sensor_entity = _find_entity(entities, "sensor")
+        sensor_entity = _find_capability_entity(entities, all_entities, "sensor", "measure_temperature")
         if sensor_entity is not None:
             entity_id = sensor_entity["entity_id"]
             return CapabilityWatch(entity_id, "number", f"states('{entity_id}') | float(0)")
@@ -747,6 +826,17 @@ def resolve_capability_watch(entities: list[dict[str, Any]], capability_id: str)
         return CapabilityWatch(
             entity_id, "enum",
             f"{{{mapping_pairs}}}.get(states('{entity_id}'), states('{entity_id}'))",
+        )
+
+    if capability_id == "thermostat_action":
+        entity = _find_entity(entities, "climate")
+        if entity is None:
+            raise CapabilityError("Fant ingen climate-entitet for thermostat_action")
+        entity_id = entity["entity_id"]
+        mapping_pairs = ", ".join(f"'{ha}': '{app}'" for ha, app in _HVAC_ACTION_TO_THERMOSTAT_ACTION.items())
+        return CapabilityWatch(
+            entity_id, "enum",
+            f"{{{mapping_pairs}}}.get(state_attr('{entity_id}', 'hvac_action'), 'idle')",
         )
 
     raise CapabilityError(

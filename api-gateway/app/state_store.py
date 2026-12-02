@@ -111,6 +111,47 @@ class GatewayStateStore:
                   PRIMARY KEY (system_id, device_id)
                 );
 
+                -- Enhetsgrupper er Zigbee-grupper som eies av ZHA (medlemmer lagres i selve
+                -- enhetene). ZHA kan ikke gi en gruppe nytt navn, så visningsnavnet ligger her.
+                -- Gruppe uten rad her vises med ZHA sitt navn. Se switch_bindings.py.
+                CREATE TABLE IF NOT EXISTS device_groups (
+                  system_id TEXT NOT NULL,
+                  group_id INTEGER NOT NULL,
+                  name TEXT NOT NULL,
+                  updated_at TEXT NOT NULL,
+                  PRIMARY KEY (system_id, group_id)
+                );
+
+                -- Direkte binding: hver bryterkanal er bundet (i bryteren) til sin egen,
+                -- systemgenererte Zigbee-gruppe `group_id`. Hva kanalen styrer, er bare
+                -- gruppens medlemmer - bryteren trenger derfor bare vekkes første gang.
+                -- `target_type`: NULL (ingenting), 'devices' (`device_ids`, JSON-liste) eller
+                -- 'group' (medlemmene speiler enhetsgruppen `follows_group_id`).
+                CREATE TABLE IF NOT EXISTS switch_channels (
+                  system_id TEXT NOT NULL,
+                  device_id TEXT NOT NULL,
+                  channel INTEGER NOT NULL,
+                  group_id INTEGER NOT NULL,
+                  target_type TEXT,
+                  device_ids TEXT NOT NULL DEFAULT '[]',
+                  follows_group_id INTEGER,
+                  updated_at TEXT NOT NULL,
+                  PRIMARY KEY (system_id, device_id, channel)
+                );
+
+                -- «Erstatt enhet»: én rad per gjennomført erstatning (device_replacement.py).
+                -- Gamle device_id-er kan slås opp videre til den nye enheten, og raden er
+                -- sporbar (hvem, når, hva som ble flyttet) i samme lokale lager som resten.
+                CREATE TABLE IF NOT EXISTS device_replacements (
+                  id TEXT PRIMARY KEY,
+                  system_id TEXT NOT NULL,
+                  old_device_id TEXT NOT NULL,
+                  new_device_id TEXT NOT NULL,
+                  replaced_by TEXT,
+                  report TEXT NOT NULL DEFAULT '{}',
+                  replaced_at TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS automation_folders (
                   id TEXT PRIMARY KEY,
                   system_id TEXT NOT NULL,
@@ -523,6 +564,238 @@ class GatewayStateStore:
                 """,
                 (system_id, device_id, icon, self._now()),
             )
+
+    # -- Enhetsgrupper og bryterkanaler (switch_bindings.py) -------------------
+
+    def list_device_group_names(self, system_id: str) -> dict[int, str]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT group_id, name FROM device_groups WHERE system_id = ?", (system_id,)
+            ).fetchall()
+            return {int(row["group_id"]): row["name"] for row in rows}
+
+    def set_device_group_name(self, system_id: str, group_id: int, name: str | None) -> None:
+        """`name=None` sletter raden (gruppen er slettet, eller ZHA-navnet skal brukes)."""
+        with self._lock, self._connect() as conn:
+            if name is None:
+                conn.execute(
+                    "DELETE FROM device_groups WHERE system_id = ? AND group_id = ?",
+                    (system_id, group_id),
+                )
+                return
+            conn.execute(
+                """
+                INSERT INTO device_groups(system_id, group_id, name, updated_at)
+                VALUES(?, ?, ?, ?)
+                ON CONFLICT(system_id, group_id) DO UPDATE SET
+                  name = excluded.name, updated_at = excluded.updated_at
+                """,
+                (system_id, group_id, name, self._now()),
+            )
+
+    @staticmethod
+    def _row_to_channel(row: sqlite3.Row) -> dict:
+        return {
+            "device_id": row["device_id"],
+            "channel": int(row["channel"]),
+            "group_id": int(row["group_id"]),
+            "target_type": row["target_type"],
+            "device_ids": json.loads(row["device_ids"] or "[]"),
+            "follows_group_id": row["follows_group_id"],
+        }
+
+    def list_switch_channels(self, system_id: str, device_id: str | None = None) -> list[dict]:
+        query = "SELECT * FROM switch_channels WHERE system_id = ?"
+        params: tuple = (system_id,)
+        if device_id is not None:
+            query += " AND device_id = ?"
+            params = (system_id, device_id)
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(query + " ORDER BY device_id, channel", params).fetchall()
+            return [self._row_to_channel(row) for row in rows]
+
+    def upsert_switch_channel(
+        self,
+        system_id: str,
+        device_id: str,
+        channel: int,
+        group_id: int,
+        target_type: str | None = None,
+        device_ids: list[str] | None = None,
+        follows_group_id: int | None = None,
+    ) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO switch_channels(system_id, device_id, channel, group_id, target_type,
+                                            device_ids, follows_group_id, updated_at)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(system_id, device_id, channel) DO UPDATE SET
+                  group_id = excluded.group_id,
+                  target_type = excluded.target_type,
+                  device_ids = excluded.device_ids,
+                  follows_group_id = excluded.follows_group_id,
+                  updated_at = excluded.updated_at
+                """,
+                (
+                    system_id,
+                    device_id,
+                    channel,
+                    group_id,
+                    target_type,
+                    json.dumps(device_ids or []),
+                    follows_group_id,
+                    self._now(),
+                ),
+            )
+
+    def delete_switch_channels(self, system_id: str, device_id: str) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "DELETE FROM switch_channels WHERE system_id = ? AND device_id = ?",
+                (system_id, device_id),
+            )
+
+    # -- Erstatt enhet (device_replacement.py) -----------------------------------
+
+    @staticmethod
+    def _swap_id(value, old: str, new: str):
+        """Bytter alle strenger lik `old` med `new` i en JSON-struktur. device_id-er er
+        HA-UUID-er, så et eksakt strengtreff er alltid en referanse til enheten."""
+        if isinstance(value, str):
+            return new if value == old else value
+        if isinstance(value, list):
+            swapped = [GatewayStateStore._swap_id(v, old, new) for v in value]
+            # Både gammel og ny i samme liste -> én
+            return list(dict.fromkeys(swapped)) if all(isinstance(v, str) for v in swapped) else swapped
+        if isinstance(value, dict):
+            return {k: GatewayStateStore._swap_id(v, old, new) for k, v in value.items()}
+        return value
+
+    def replace_device_references(self, system_id: str, old_device_id: str, new_device_id: str) -> dict:
+        """Flytter alt gatewayen selv har lagret om `old_device_id` over på `new_device_id`, i én
+        transaksjon: ikon, hjem-favoritter (alle brukere), bryterkanaler (både som bryter og som
+        mål) og automasjonsdefinisjoner. Returnerer hva som ble endret - automasjonene må
+        kompileres på nytt av kalleren."""
+
+        def swap(value):
+            return self._swap_id(value, old_device_id, new_device_id)
+
+        now = self._now()
+        changed: dict = {"icon": False, "favorites": 0, "switch_channels": 0, "automation_ids": []}
+        with self._lock, self._connect() as conn:
+            icon = conn.execute(
+                "SELECT icon FROM system_device_icons WHERE system_id = ? AND device_id = ?",
+                (system_id, old_device_id),
+            ).fetchone()
+            if icon:
+                conn.execute(
+                    """
+                    INSERT INTO system_device_icons(system_id, device_id, icon, updated_at)
+                    VALUES(?, ?, ?, ?)
+                    ON CONFLICT(system_id, device_id) DO UPDATE SET
+                      icon = excluded.icon, updated_at = excluded.updated_at
+                    """,
+                    (system_id, new_device_id, icon["icon"], now),
+                )
+                conn.execute(
+                    "DELETE FROM system_device_icons WHERE system_id = ? AND device_id = ?",
+                    (system_id, old_device_id),
+                )
+                changed["icon"] = True
+
+            for row in conn.execute("SELECT user_id, device_ids_ordered FROM user_home_favorites").fetchall():
+                ids = json.loads(row["device_ids_ordered"] or "[]")
+                if old_device_id in ids:
+                    conn.execute(
+                        "UPDATE user_home_favorites SET device_ids_ordered = ?, updated_at = ? WHERE user_id = ?",
+                        (json.dumps(swap(ids)), now, row["user_id"]),
+                    )
+                    changed["favorites"] += 1
+
+            # Bryteren selv: kanalene (og kanalgruppene) følger med til den nye bryteren
+            cur = conn.execute(
+                "UPDATE switch_channels SET device_id = ?, updated_at = ? WHERE system_id = ? AND device_id = ?",
+                (new_device_id, now, system_id, old_device_id),
+            )
+            changed["switch_channels"] += cur.rowcount
+            # Enheten som mål for en bryterkanal
+            for row in conn.execute(
+                "SELECT device_id, channel, device_ids FROM switch_channels WHERE system_id = ?", (system_id,)
+            ).fetchall():
+                ids = json.loads(row["device_ids"] or "[]")
+                if old_device_id in ids:
+                    conn.execute(
+                        """UPDATE switch_channels SET device_ids = ?, updated_at = ?
+                           WHERE system_id = ? AND device_id = ? AND channel = ?""",
+                        (json.dumps(swap(ids)), now, system_id, row["device_id"], row["channel"]),
+                    )
+                    changed["switch_channels"] += 1
+
+            for row in conn.execute(
+                "SELECT id, definition FROM automations WHERE system_id = ?", (system_id,)
+            ).fetchall():
+                definition = json.loads(row["definition"] or "{}")
+                swapped = swap(definition)
+                if swapped != definition:
+                    conn.execute(
+                        "UPDATE automations SET definition = ?, updated_at = ? WHERE id = ?",
+                        (json.dumps(swapped), now, row["id"]),
+                    )
+                    changed["automation_ids"].append(row["id"])
+        return changed
+
+    def remove_switch_target(self, system_id: str, device_id: str) -> None:
+        """En slettet enhet skal ikke bli stående som mål i en bryterkanal."""
+        with self._lock, self._connect() as conn:
+            for row in conn.execute(
+                "SELECT device_id, channel, device_ids FROM switch_channels WHERE system_id = ?", (system_id,)
+            ).fetchall():
+                ids = json.loads(row["device_ids"] or "[]")
+                if device_id in ids:
+                    conn.execute(
+                        """UPDATE switch_channels SET device_ids = ?, updated_at = ?
+                           WHERE system_id = ? AND device_id = ? AND channel = ?""",
+                        (json.dumps([i for i in ids if i != device_id]), self._now(),
+                         system_id, row["device_id"], row["channel"]),
+                    )
+
+    def record_device_replacement(
+        self, system_id: str, old_device_id: str, new_device_id: str, replaced_by: str | None, report: dict
+    ) -> dict:
+        item = {
+            "id": f"repl_{uuid.uuid4().hex[:12]}",
+            "old_device_id": old_device_id,
+            "new_device_id": new_device_id,
+            "replaced_by": replaced_by,
+            "report": report,
+            "replaced_at": self._now(),
+        }
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """INSERT INTO device_replacements(id, system_id, old_device_id, new_device_id,
+                                                   replaced_by, report, replaced_at)
+                   VALUES(?, ?, ?, ?, ?, ?, ?)""",
+                (item["id"], system_id, old_device_id, new_device_id, replaced_by,
+                 json.dumps(report), item["replaced_at"]),
+            )
+        return item
+
+    def resolve_replaced_device_id(self, system_id: str, device_id: str) -> str | None:
+        """Følger erstatningskjeden (A -> B -> C). `None` hvis enheten aldri er erstattet."""
+        current, seen = device_id, set()
+        with self._lock, self._connect() as conn:
+            while current not in seen:
+                seen.add(current)
+                row = conn.execute(
+                    """SELECT new_device_id FROM device_replacements
+                       WHERE system_id = ? AND old_device_id = ? ORDER BY replaced_at DESC LIMIT 1""",
+                    (system_id, current),
+                ).fetchone()
+                if not row:
+                    break
+                current = row["new_device_id"]
+        return None if current == device_id else current
 
     def get_home_favorites(self, user_id: str) -> dict | None:
         with self._lock, self._connect() as conn:

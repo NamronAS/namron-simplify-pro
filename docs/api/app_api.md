@@ -1084,6 +1084,12 @@ measure/meter/alarm sensor set) is implemented in `api-gateway/app/capabilities.
 `build_capabilities()`/`_TITLES` there when a new device type needs a capability id that doesn't
 exist yet, rather than inventing a one-off top-level field like the legacy fields above did.
 
+**`thermostat_action` (what the thermostat is doing right now).** Read-only enum on `climate`
+devices: `heating`, `cooling`, `idle` or `off`, from HA's `hvac_action` (for the Namron thermostat
+that is the relay state, 0x0029). Use it for "heating now" status in the UI instead of comparing
+`measure_temperature` with `target_temperature`. Only present when the integration reports it -
+fall back to the comparison when it is missing. Also usable as an automation trigger/condition.
+
 **`regulator_level` (thermostat in power-regulator mode).** The Namron thermostat
 (4512795/4512796) can run as a *power regulator* ("Effektregulator", the `namron_control_mode`
 setting): a fixed duty cycle in % of a period, no sensor, so `target_temperature` is ignored by
@@ -1126,6 +1132,11 @@ to it via this same endpoint (`PUT .../capabilities/button`) to trigger it; devi
 
 A device's `button` capability also covers HA's identify button when the integration marks it
 `diagnostic` (ZHA does) - it is recognised by `device_class: identify`.
+
+Likewise, `measure_battery`, `alarm_tamper` and `alarm_battery` are capabilities even though ZHA
+marks the underlying entities `diagnostic` - for a battery-powered sensor they are part of what
+the device reports, and automations can trigger on them. They never change the device's `class`.
+The battery entity still also appears under `settings` as read-only diagnostics (unchanged).
 
 ### Device settings (`settings`)
 
@@ -1234,9 +1245,293 @@ Not every device can be removed this way:
 - `404` if the device doesn't exist.
 - `200` with `{"deleted": true}` on success. Any icon override for the device is cleared too.
 
+**Zigbee devices** (`platform: "zha"`) are removed through ZHA itself (`zha.remove`), because ZHA
+doesn't support HA's generic config-entry removal. The device is sent a Zigbee Leave, removed from
+the coordinator, and disappears from HA's DeviceRegistry; the endpoint waits (up to ~10 s) until it
+is gone before answering. A sleeping battery device may miss the Leave - it is still removed, but
+must be factory reset before it can be paired again (worth saying in the app's confirm dialog).
+Additional errors for Zigbee devices: `400` for the Zigbee coordinator itself (can't be deleted),
+`504` if ZHA accepted the removal but the device is still registered after the wait (refresh the
+device list shortly after).
+
 The app is expected to attempt the delete and surface the `400` message (which repeats HA's
 own error) rather than trying to predict deletability up front - HA doesn't expose a
 "can this be deleted" flag to check first.
+
+### Adding Zigbee devices (pairing)
+
+`POST/GET/DELETE /systems/{systemId}/zigbee/pairing` - the app's "Add device" flow for Zigbee.
+The gateway uses ZHA's own pairing mechanism (`zha/devices/permit`, the same call HA's frontend
+uses) and turns ZHA's join/interview events into one pollable pairing session. There is one
+session per gateway (one coordinator, the join window is network-wide), held in memory only.
+
+Requires owner, `admin` role, or the `devices:manage` permission (`403` otherwise) - opening the
+network for join is not something a child/guest account should be able to do.
+
+**`POST`** - opens the network for join. Body is optional:
+`{"duration_seconds": 120}` (1-254, default 120). Idempotent while the window is open (returns
+the running session). Errors: `503` if Zigbee (ZHA) isn't set up on the system, `504` if the
+coordinator doesn't respond within 10 s, `502` if HA is unreachable.
+
+**`GET`** - current (or last) session; `404` if none has been started since the gateway
+started. Poll every 1-2 s while the pairing screen is open.
+
+**`DELETE`** - stops the session and closes the join window on the radio immediately. Safe to
+call without a session (returns `{"state": "idle", "devices": []}`). Call it when the user
+leaves the pairing screen - otherwise the window stays open until `duration_seconds` runs out.
+
+Session shape (all three endpoints):
+
+```json
+{
+  "id": "5f0c...",
+  "state": "open",
+  "started_at": "2026-12-02T10:00:00+00:00",
+  "permit_expires_at": "2026-12-02T10:02:00+00:00",
+  "remaining_seconds": 87,
+  "error": null,
+  "devices": [
+    {
+      "ieee": "a4:c1:38:00:00:00:00:01",
+      "manufacturer": "NamronAS",
+      "model": "Simplify Smart puck dimmer",
+      "status": "ready",
+      "device_id": "9b1e...",
+      "already_known": false,
+      "device": { "id": "9b1e...", "name": "...", "capabilities_obj": {}, "...": "same as GET .../devices/{deviceId}" }
+    }
+  ]
+}
+```
+
+`state`:
+
+| Value | Meaning |
+|---|---|
+| `opening` | Waiting for the coordinator to confirm (only seen briefly) |
+| `open` | Network accepts new devices - show countdown from `remaining_seconds` |
+| `finishing` | Join window has closed, but at least one device is still being interviewed. The gateway keeps listening up to 90 s after the last progress |
+| `closed` | Done (window expired, all devices finished, or stopped via `DELETE`) |
+| `failed` | Lost connection to HA, or the start failed - see `error`. `POST` again to retry |
+
+Device `status` only moves forward: `joined` (in the network, model unknown yet) → `identified`
+(manufacturer/model read) → `ready` (HA has created the device and its entities). `device_id`
+and `device` are set only at `ready`; `device` is the same app-facing payload as
+`GET .../devices/{deviceId}` (or `null` if HA couldn't be queried - fetch it later). From
+`ready`, the app can go straight to name/room/icon via `PATCH .../devices/{deviceId}`.
+
+`already_known: true` means the device already existed before the session started (a re-join
+or a reset device being added back) - the app should not present it as new. A device stuck at
+`joined`/`identified` when the session reaches `closed` didn't finish its interview: typically a
+sleepy battery device - ask the user to wake it (press a button) or reset and try again.
+
+Not supported yet: install codes / Zigbee 3.0 QR codes, and pairing through a specific router.
+
+### Repair and replace Zigbee devices
+
+Two maintenance actions for any Zigbee device (`platform: "zha"`). Both open the network the same
+way as pairing and return the pairing session (same shape as `GET .../zigbee/pairing`) with an
+extra `purpose` object. The app follows progress by polling `GET .../zigbee/pairing`; leaving the
+screen should `DELETE .../zigbee/pairing` as usual. Both require `devices:manage`.
+
+**Repair** - `POST /systems/{systemId}/devices/{deviceId}/repair` (body optional:
+`{"duration_seconds": 120}`). The same physical device is reset and paired again (factory reset,
+fell out of the network). HA keeps the device, its entities and history because the IEEE address
+is unchanged, and reconfigures reporting by itself. What the device forgot is restored by the
+gateway: Zigbee group memberships (switch channels, device groups) and - for switches - the
+switch's own bindings (written again, forced; a sleeping switch confirms on next button press).
+
+**Replace** - `POST /systems/{systemId}/devices/{deviceId}/replace`:
+
+| Body | Behaviour |
+|---|---|
+| `{}` or `{"duration_seconds": 120}` | Opens the network. The first *new* device that finishes pairing takes the old device's place. If the old device itself comes back, it is treated as a repair |
+| `{"new_device_id": "..."}` | Replaces right away with a device that is already paired (e.g. after repair found a different device). Response is the report below, not a session |
+
+What the new device takes over:
+
+- **Name and room** (copied in HA's device registry).
+- **History / insights**: the new device's entities get the old entity ids. HA's recorder keeps
+  writing to the old history, so charts and energy statistics continue without a gap. The new
+  device gets a new `device_id`, so insight log ids (`<device_id>:<capability>`) change.
+- **Links**: every Zigbee group the old device was in (switch channels and device groups); if it
+  was a switch, the new switch gets the same channel groups and is bound to them.
+- **Automations**: every `device_id` reference in automation definitions is moved to the new
+  device and the automations are compiled again.
+- **Gateway data**: icon override, home favorites (all users), switch channel targets.
+
+The old device is removed from the Zigbee network and HA first; if that fails, nothing has been
+changed. Requirements: both are Zigbee devices of the same kind (`device_type`), and a
+replacement switch must have at least the channels the old one had bindings on. A different
+model is allowed (`warnings`); entities that have no counterpart are listed in
+`entities_unmatched`.
+
+`purpose` in the session:
+
+```json
+{
+  "type": "replace",
+  "device_id": "<device being repaired/replaced>",
+  "status": "done",
+  "new_device_id": "<device that showed up>",
+  "result": "replace",
+  "error": null,
+  "report": {
+    "old_device_id": "...", "new_device_id": "...",
+    "entities_moved": 4, "entities_unmatched": [],
+    "groups_restored": 2, "groups_failed": [],
+    "switch_channels_moved": 1, "automations_updated": 1, "automations_failed": [],
+    "favorites_updated": 1, "warnings": []
+  }
+}
+```
+
+| `status` | Meaning |
+|---|---|
+| `waiting` | Waiting for the device to pair. If the session reaches `closed` while still `waiting`, nothing showed up - offer to try again |
+| `working` | The device is back; the gateway is restoring/moving things |
+| `done` | Finished. `result`: `repair` or `replace` (replace: the old `device_id` no longer exists - navigate away from it). `report` as above; repair reports `groups_restored`, `groups_failed`, `bindings_requeued` |
+| `failed` | `error` says why (e.g. different kind of device). The new device stays paired as a normal device |
+| `different_device` | Repair only: a new, different device joined instead. Offer "Replace with this one" → `POST .../replace` with `new_device_id` |
+
+The network is closed as soon as the purpose is done or failed. Errors on the `POST` calls:
+`400` not a Zigbee device / incompatible replacement, `404` unknown device, `409` the new switch
+already has bindings of its own.
+
+### Switch bindings (direct control without the hub)
+
+A battery switch channel (or the rotary remote's knob) can control lights, relays and plugs
+**directly over Zigbee** - it keeps working when the gateway is down. Devices with
+`supports_binding: true` (device object) have this. See `api-gateway/app/switch_bindings.py`.
+
+How it works (relevant for the UI):
+
+- Each channel is bound *in the switch* to its own system-generated Zigbee group. What the channel
+  controls is only that group's members, stored in the target devices (mains powered, always
+  awake). **The switch only has to be woken the first time a channel is bound** - changing
+  devices afterwards is instant.
+- Right after pairing the gateway binds all channels to empty groups while the switch is still
+  awake. Then `switch_ready: true` and the app can skip the wake animation entirely.
+- On a light, the switch controls on/off and dimming; the rotary remote also controls colour
+  temperature. On a relay/plug, on/off. The gateway binds what the switch supports; targets
+  ignore what they can't do (`features` on candidates shows what will work).
+
+Requires owner, `admin` role, or `devices:manage` for writes (same as pairing).
+
+#### `GET /systems/{systemId}/devices/{deviceId}/bindings`
+
+```json
+{
+  "device_id": "6820...",
+  "kind": "switch",
+  "channels": [
+    {
+      "channel": 1,
+      "target": {"type": "devices", "device_ids": ["116a..."]},
+      "device_ids": ["116a..."],
+      "status": "bound",
+      "error": null,
+      "failed_device_ids": []
+    },
+    {"channel": 2, "target": null, "device_ids": [], "status": "unbound", "error": null, "failed_device_ids": []}
+  ],
+  "switch_ready": true,
+  "awaiting_wake": false
+}
+```
+
+- `kind`: `switch` (rocker channels; draw one rocker per channel - channel N = top/bottom button
+  pair N) or `rotary` (one channel, the knob).
+- `channels`: one per active channel. The wireless switch reports 1, 2 or 3 depending on the
+  selector on the back (read from its Zigbee endpoints).
+- `target`: what the user chose - `{"type": "devices", "device_ids": [...]}`,
+  `{"type": "group", "group_id": "4099"}` (follows a device group), or `null`.
+- `device_ids`: what the channel actually controls right now (confirmed group members).
+- `status`:
+
+| Value | UI |
+|---|---|
+| `unbound` | Pencil icon - nothing bound |
+| `pending` | Wake animation: "Press a button on the switch three times to wake it". Poll this endpoint every 2 s until it changes |
+| `bound` | Green check |
+| `error` | Error icon + `error`. Either the switch rejected the binding (binding table full etc.) or some targets in `failed_device_ids` didn't accept group membership (offline?) - offer "try again" (`PUT` again) |
+
+- `switch_ready`: every channel is bound to its group in the switch - a `PUT` will come back
+  `bound` without waking.
+- `awaiting_wake`: at least one channel is `pending`.
+
+`400` if the device doesn't support direct binding, `503` if Zigbee isn't set up.
+
+#### `GET /systems/{systemId}/devices/{deviceId}/bindings/candidates`
+
+Devices (lights, relays, plugs on Zigbee that support groups) and device groups the switch can
+be bound to:
+
+```json
+{
+  "devices": [
+    {"device_id": "116a...", "name": "Stue tak", "area_id": "stue", "device_type": "light", "features": ["on_off", "level"]},
+    {"device_id": "ee5f...", "name": "Kjøkken", "area_id": null, "device_type": "switch", "features": ["on_off"]}
+  ],
+  "groups": [ "... same shape as GET /systems/{systemId}/device-groups, only kind: user ..." ]
+}
+```
+
+`features`: `on_off`, `level` (dimming), `color_temp` (only the rotary remote uses it).
+
+#### `PUT /systems/{systemId}/devices/{deviceId}/bindings/{channel}`
+
+Body - exactly one of:
+
+```json
+{"device_ids": ["116a...", "ee5f..."]}
+```
+```json
+{"group_id": "4099"}
+```
+
+Returns the whole switch (same shape as `GET .../bindings`). If the channel comes back
+`pending`, show the wake animation and poll `GET .../bindings`. If it comes back `bound`, the
+switch was already prepared - no wake needed. `400` for targets a switch can't control
+(thermostats, the switch itself, non-Zigbee devices), `404` for an unknown channel/group.
+
+With `group_id`, the channel follows the group: when the group's members change via
+`PATCH .../device-groups/{groupId}`, the channel is updated too (no wake needed).
+
+#### `DELETE /systems/{systemId}/devices/{deviceId}/bindings/{channel}`
+
+The channel no longer controls anything. No wake needed. Returns the whole switch.
+
+### Device groups
+
+`GET/POST /systems/{systemId}/device-groups`, `PATCH/DELETE .../device-groups/{groupId}`.
+Device groups are Zigbee groups (owned by ZHA); members store the group themselves, so a switch
+bound to a group works without the hub.
+
+```json
+{
+  "id": "4099",
+  "name": "Stue",
+  "kind": "user",
+  "device_ids": ["116a...", "ee5f..."],
+  "source": null,
+  "used_by": [{"device_id": "6820...", "channel": 1}]
+}
+```
+
+- `kind: user` - created by the user. Editable.
+- `kind: system` - one per switch channel, generated by the gateway (`name` like
+  "Bryter gang – kanal 2", `source: {"device_id", "channel"}`). Read-only (`400` on
+  `PATCH`/`DELETE`) - they are managed from the switch. Show them in a separate
+  "System-generated" section under device groups, and hide those with no `device_ids`.
+- `used_by`: switch channels that follow this group.
+
+**`POST`** `{"name": "Stue", "device_ids": [...]}` → `201` with the group.
+**`PATCH`** `{"name"?: "...", "device_ids"?: [...]}` → the group. Switch channels following the
+group are updated.
+**`DELETE`** → `{"deleted": true}`; `409` while a switch channel follows the group.
+
+Same write permissions as bindings. Only lights/relays/plugs can be members (`400` otherwise).
 
 ### Writing values back to Home Assistant (legacy path)
 
@@ -1383,6 +1678,19 @@ Errors:
 
 ## Change log
 
+- 2026-12-02: Added repair and replace for Zigbee devices
+  (`POST .../devices/{deviceId}/repair`, `POST .../devices/{deviceId}/replace`) and `purpose` on
+  the pairing session - see "Repair and replace Zigbee devices". Pairing now always re-sends a
+  switch's bindings (a switch paired again after a factory reset had lost them).
+- 2026-12-02: Added switch bindings (`GET/PUT/DELETE .../devices/{deviceId}/bindings[/{channel}]`,
+  `GET .../bindings/candidates`) and device groups (`/systems/{systemId}/device-groups`), and
+  `supports_binding` on the device object - see "Switch bindings" and "Device groups".
+- 2026-12-02: `DELETE /systems/{systemId}/devices/{deviceId}` now removes Zigbee devices through
+  ZHA (`zha.remove`) - previously it always returned `400` for them, since ZHA doesn't support
+  HA's generic device removal.
+- 2026-12-02: Added the read-only `thermostat_action` capability (`heating`/`cooling`/`idle`/`off`).
+- 2026-12-02: Added Zigbee pairing (`POST/GET/DELETE /systems/{systemId}/zigbee/pairing`) - see
+  "Adding Zigbee devices (pairing)". Requires owner/admin or the new `devices:manage` permission.
 - 2026-12-02: Added `class: remote` (battery wall switches / rotary remotes, previously `sensor`)
   and the optional `hint` field on device settings. Added `wake_hint` on the device object
   (sleeping battery remotes: setting writes are queued until the device wakes), `pending` on

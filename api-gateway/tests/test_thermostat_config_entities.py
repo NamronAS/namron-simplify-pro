@@ -63,3 +63,27 @@ class ThermostatConfigEntityTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_thermostat_action_from_hvac_action():
+    from app.capabilities import build_capabilities, resolve_capability_watch
+
+    climate = {
+        "entity_id": "climate.termostat",
+        "state": "heat",
+        "attributes": {"temperature": 21, "current_temperature": 19, "hvac_modes": ["off", "heat"],
+                       "hvac_action": "heating"},
+    }
+    capabilities, caps = build_capabilities([climate])
+    assert "thermostat_action" in capabilities
+    assert caps["thermostat_action"]["value"] == "heating"
+    assert caps["thermostat_action"]["setable"] is False
+
+    climate["attributes"]["hvac_action"] = "preheating"
+    assert build_capabilities([climate])[1]["thermostat_action"]["value"] == "idle"
+
+    del climate["attributes"]["hvac_action"]
+    assert "thermostat_action" not in build_capabilities([climate])[0]
+
+    watch = resolve_capability_watch([{**climate, "attributes": {"hvac_action": "idle"}}], "thermostat_action")
+    assert "hvac_action" in watch.value_template

@@ -325,6 +325,21 @@ def require_manage_accounts(account: AccountSummary) -> None:
         )
 
 
+def require_manage_devices(account: AccountSummary) -> None:
+    """Legge til (pare) enheter åpner Zigbee-nettverket for join - forbeholdt eier/admin eller
+    eksplisitt `devices:manage`-permission. Barn/gjest skal ikke kunne gjøre det."""
+    if (
+        not account.is_owner
+        and account.role != "admin"
+        and "devices:manage" not in account.permissions
+        and "*" not in account.permissions
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Mangler tilgang til å legge til enheter",
+        )
+
+
 def update_profile(account_id: str, fields: dict) -> AccountSummary:
     """`PATCH /accounts/me` - navn/språk. `fields` kommer fra `ProfileUpdateRequest`, allerede
     filtrert til kun de feltene som faktisk ble sendt (`exclude_unset`, se main.py)."""

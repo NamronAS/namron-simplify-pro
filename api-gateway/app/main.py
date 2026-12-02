@@ -36,6 +36,9 @@ Endepunkter Flutter-appen bruker:
   GET  /systems/{id}/network                – gateway-/ethernet-/wifi-status (best-effort, se network.py)
   GET  /systems/{id}/network/wifi/scan      – skann synlige WiFi-nett
   POST /systems/{id}/network/wifi/connect   – koble gatewayen til et WiFi-nett
+  POST/GET/DELETE /systems/{id}/zigbee/pairing
+                             – «Legg til enhet»: åpne Zigbee-nettverket for join, poll
+                               paringsstatus, avbryt (se zigbee_pairing.py)
   GET  /health              – helsesjekk (uautentisert, brukes av Docker/load balancer)
   GET  /discovery           – lokal oppdaging: hvem er denne gatewayen, satt opp eller ny
                                (uautentisert, samme innhold som mDNS-annonsen _simplify._tcp,
@@ -47,6 +50,7 @@ OpenAPI-spec for Dart-klientgenerering: http://localhost:8000/openapi.json
 Kjør lokalt: uvicorn app.main:app --reload
 Kjør i Docker: se docker-compose.yml / docker-compose.mac.yml
 """
+import asyncio
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -62,14 +66,22 @@ from pydantic import BaseModel, Field
 import app.automation_compiler as automation_compiler
 import app.ha_client as ha
 import app.network as network
-from app import accounts, discovery
-from app import energy_history, insights
+from app import accounts
 from app.auth import get_current_account, get_current_user, router as auth_router
 from app.automation_compiler import CompileContext, CompileError
 from app.capabilities import CapabilityError, resolve_capability_command
 from app.device_settings import SettingError, resolve_setting_command
 from app.cloud_connector import cloud_connector
 from app.state_store import state_store
+from app import device_replacement, discovery, energy_history, insights, switch_bindings
+from app.device_replacement import ReplacementError
+from app.switch_bindings import BindingError
+from app.zigbee_pairing import (
+    DEFAULT_DURATION_SECONDS as ZIGBEE_DEFAULT_DURATION,
+    MAX_DURATION_SECONDS as ZIGBEE_MAX_DURATION,
+    ZigbeePairingError,
+    pairing_manager,
+)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("main")
@@ -770,6 +782,7 @@ def _public_device(device: dict, icon_overrides: dict[str, str] | None = None) -
     public = dict(device)
     public.pop("entities", None)
     public.pop("_config_entries", None)
+    public.pop("_zha_ieee", None)
     public["icon"] = (icon_overrides or {}).get(device.get("id"))
     return public
 
@@ -877,13 +890,61 @@ async def patch_system_device(
     return _public_device(refreshed_device, state_store.list_device_icons(systemId))
 
 
+ZHA_REMOVE_TIMEOUT_SECONDS = 30
+ZHA_REMOVE_POLL_INTERVAL_SECONDS = 0.5
+ZHA_REMOVE_POLL_ATTEMPTS = 20
+
+
+async def _remove_zha_device(device_id: str, ieee: str) -> None:
+    """Fjerner en Zigbee-enhet fra ZHA (og dermed fra nettverket og HA sitt DeviceRegistry).
+
+    ZHA implementerer ikke HA sin generelle `remove_config_entry`-sletting, så den vanlige
+    veien i `delete_system_device` gir alltid 400 for Zigbee-enheter. `zha.remove` sender ZDO
+    Leave til enheten; en batteridrevet enhet som sover får ikke med seg Leave, men slettes
+    likevel fra koordinatoren og må tilbakestilles før den kan pares på nytt. ZHA fjerner
+    registeroppføringen asynkront, så vi venter til den er borte før vi svarer."""
+    try:
+        zha_info = await ha.get_zha_device(ieee)
+    except ha.HACommandError:
+        zha_info = {}
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"HA utilgjengelig: {exc}")
+    if zha_info.get("active_coordinator"):
+        raise HTTPException(status_code=400, detail="The Zigbee coordinator can't be deleted")
+
+    try:
+        await asyncio.wait_for(ha.remove_zha_device(ieee), timeout=ZHA_REMOVE_TIMEOUT_SECONDS)
+    except ha.HACommandError as exc:
+        raise HTTPException(status_code=400, detail=f"Device could not be deleted: {exc}")
+    except TimeoutError:
+        raise HTTPException(status_code=504, detail="Zigbee removal timed out - try again")
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"HA utilgjengelig: {exc}")
+
+    for _ in range(ZHA_REMOVE_POLL_ATTEMPTS):
+        try:
+            remaining = await ha.get_devices()
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"HA utilgjengelig: {exc}")
+        if not any(d.get("id") == device_id for d in remaining):
+            logger.info("Zigbee-enhet fjernet fra ZHA [device=%s, ieee=%s]", device_id, ieee)
+            return
+        await asyncio.sleep(ZHA_REMOVE_POLL_INTERVAL_SECONDS)
+    raise HTTPException(
+        status_code=504,
+        detail="Zigbee removal was sent, but the device is still registered - refresh in a moment",
+    )
+
+
 @app.delete(
     "/systems/{systemId}/devices/{deviceId}",
     tags=["app"],
     operation_id="deleteSystemDevice",
 )
 async def delete_system_device(systemId: str, deviceId: str, user: CurrentUser) -> dict:
-    """Removes a device from HA, one config-entry unlink at a time (see
+    """Zigbee (ZHA) devices are removed through ZHA itself (`_remove_zha_device`: leaves the
+    Zigbee network and disappears from HA's DeviceRegistry). All other devices are removed from
+    HA one config-entry unlink at a time (see
     `ha.remove_device_config_entry`) - the same mechanism HA's own frontend uses for its
     "Delete device" button. `400` if the device has no config entries to unlink (nothing this
     endpoint can do - HA gave the gateway no removable ownership to release) or if HA's
@@ -899,6 +960,15 @@ async def delete_system_device(systemId: str, deviceId: str, user: CurrentUser) 
     device = next((d for d in devices if d.get("id") == deviceId), None)
     if device is None:
         raise HTTPException(status_code=404, detail="Device not found")
+
+    if device.get("_zha_ieee"):
+        await _remove_zha_device(deviceId, device["_zha_ieee"])
+        state_store.set_device_icon(systemId, deviceId, None)
+        # En slettet bryter etterlater kanalgrupper - rydd dem bort (best-effort)
+        await switch_bindings.remove_switch(state_store, systemId, deviceId)
+        # ...og en slettet målenhet skal ikke stå igjen som mål i en bryterkanal
+        state_store.remove_switch_target(systemId, deviceId)
+        return {"deleted": True}
 
     config_entry_ids = list(device.get("_config_entries") or [])
     if not config_entry_ids:
@@ -923,6 +993,375 @@ async def delete_system_device(systemId: str, deviceId: str, user: CurrentUser) 
         )
 
     state_store.set_device_icon(systemId, deviceId, None)
+    return {"deleted": True}
+
+
+class StartZigbeePairingRequest(BaseModel):
+    duration_seconds: int = Field(default=ZIGBEE_DEFAULT_DURATION, ge=1, le=ZIGBEE_MAX_DURATION)
+
+
+async def _enrich_pairing_session(systemId: str, session: dict) -> dict:
+    """Legger app-enheten (`_public_device`, samme form som `GET .../devices/{deviceId}`) på
+    hver ferdig parede enhet, så appen kan gå rett videre til navn/rom/ikon uten et ekstra kall.
+    Best-effort: hvis HA ikke svarer, får enheten `device: null` og appen kan hente den senere."""
+    devices = session.get("devices") or []
+    ready_ids = {d["device_id"] for d in devices if d.get("device_id")}
+    by_id: dict[str, dict] = {}
+    if ready_ids:
+        try:
+            icon_overrides = state_store.list_device_icons(systemId)
+            for device in await ha.get_devices():
+                if device.get("id") in ready_ids:
+                    by_id[device["id"]] = _public_device(device, icon_overrides)
+        except Exception as exc:
+            logger.warning("Kunne ikke hente parede enheter fra HA: %s", exc)
+    for paired in devices:
+        paired["device"] = by_id.get(paired.get("device_id"))
+    return session
+
+
+@app.post(
+    "/systems/{systemId}/zigbee/pairing",
+    tags=["app"],
+    operation_id="startZigbeePairing",
+)
+async def start_zigbee_pairing(
+    systemId: str, account: CurrentAccount, body: StartZigbeePairingRequest | None = None
+) -> dict:
+    """Åpner Zigbee-nettverket for nye enheter i `duration_seconds` (standard 120, maks 254).
+    Idempotent mens vinduet er åpent. Poll `GET` for fremdrift. Krever eier/admin eller
+    `devices:manage`."""
+    _get_system_or_404(systemId)
+    accounts.require_manage_devices(account)
+    duration = (body or StartZigbeePairingRequest()).duration_seconds
+    return await _start_pairing(systemId, account, duration, purpose=None)
+
+
+async def _recompile_automation(system_id: str, automation_id: str) -> None:
+    automation = state_store.get_automation(system_id, automation_id)
+    if automation is None:
+        return
+    fields = await _compile_and_sync_automation(system_id, automation)
+    state_store.patch_automation(system_id, automation_id, fields)
+
+
+async def _replace_device(system_id: str, old_id: str, new_id: str, replaced_by: str | None) -> dict:
+    return await device_replacement.replace(
+        state_store,
+        system_id,
+        old_id,
+        new_id,
+        remove_device=_remove_zha_device,
+        recompile_automation=_recompile_automation,
+        replaced_by=replaced_by,
+    )
+
+
+async def _on_paired_device_ready(system_id: str, device_id: str, already_known: bool) -> None:
+    """Kjøres for hver enhet som blir ferdig intervjuet i en paringsøkt.
+
+    - Reparer: enheten kom tilbake (samme IEEE) -> legg inn grupper/bindinger på nytt. En annen,
+      ny enhet -> `different_device`, så appen kan tilby «Erstatt med denne?».
+    - Erstatt: første nye enhet tar plassen til den gamle. Kommer den gamle tilbake i stedet,
+      er det en reparasjon.
+    - Ellers (og for enheter formålet ikke gjelder): forhåndsbinding av brytere, tvunget, så en
+      bryter som pares på nytt etter fabrikkreset får bindingene sine tilbake.
+    """
+    purpose = pairing_manager.purpose
+    if purpose is not None and purpose.get("status") == "waiting":
+        target = purpose["device_id"]
+        action: str | None = None
+        if device_id == target:
+            action = "repair"
+        elif not already_known:
+            action = "replace" if purpose["type"] == "replace" else "different_device"
+        if action == "different_device":
+            pairing_manager.update_purpose(status="different_device", new_device_id=device_id)
+        elif action is not None:
+            pairing_manager.update_purpose(status="working", new_device_id=device_id)
+            try:
+                if action == "repair":
+                    report = await device_replacement.repair(state_store, system_id, device_id)
+                else:
+                    report = await _replace_device(system_id, target, device_id, purpose.get("started_by"))
+                pairing_manager.update_purpose(status="done", result=action, report=report)
+            except (ReplacementError, HTTPException) as exc:
+                pairing_manager.update_purpose(status="failed", error=exc.detail)
+            except Exception as exc:  # noqa: BLE001 - skal aldri ta ned paringen
+                logger.exception("Reparer/erstatt feilet [device=%s]", device_id)
+                pairing_manager.update_purpose(status="failed", error=str(exc))
+            # Jobben er gjort - ikke la nettverket stå åpent for andre enheter
+            await pairing_manager.stop()
+            return
+    await switch_bindings.prebind(state_store, system_id, device_id)
+
+
+async def _start_pairing(
+    systemId: str, account: Any, duration: int, purpose: dict[str, Any] | None
+) -> dict:
+    pairing_manager.on_device_ready = lambda device_id, already_known: _on_paired_device_ready(
+        systemId, device_id, already_known
+    )
+    try:
+        known_ids = {d.get("id") for d in await ha.get_devices() if d.get("id")}
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"HA utilgjengelig: {exc}")
+    try:
+        session = await pairing_manager.start(
+            duration, started_by=account.id, known_device_ids=known_ids, purpose=purpose
+        )
+    except ZigbeePairingError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+    return await _enrich_pairing_session(systemId, session)
+
+
+async def _get_zigbee_device_or_error(device_id: str) -> dict:
+    try:
+        devices = await ha.get_devices()
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"HA utilgjengelig: {exc}")
+    device = next((d for d in devices if d.get("id") == device_id), None)
+    if device is None:
+        raise HTTPException(status_code=404, detail="Device not found")
+    if not device.get("_zha_ieee"):
+        raise HTTPException(status_code=400, detail="Only Zigbee devices can be repaired or replaced")
+    return device
+
+
+class RepairDeviceRequest(BaseModel):
+    duration_seconds: int = Field(default=ZIGBEE_DEFAULT_DURATION, ge=1, le=ZIGBEE_MAX_DURATION)
+
+
+class ReplaceDeviceRequest(BaseModel):
+    # Satt: erstatt med en enhet som allerede er paret (svaret er rapporten). Utelatt: åpne
+    # for paring - første nye enhet tar plassen (følg med via `GET .../zigbee/pairing`).
+    new_device_id: str | None = None
+    duration_seconds: int = Field(default=ZIGBEE_DEFAULT_DURATION, ge=1, le=ZIGBEE_MAX_DURATION)
+
+
+@app.post(
+    "/systems/{systemId}/devices/{deviceId}/repair",
+    tags=["app"],
+    operation_id="repairDevice",
+)
+async def repair_device(
+    systemId: str, deviceId: str, account: CurrentAccount, body: RepairDeviceRequest | None = None
+) -> dict:
+    """Reparer en Zigbee-enhet: åpner for paring, brukeren tilbakestiller enheten og parer den
+    på nytt. Når den samme enheten er tilbake, legges gruppemedlemskap og bryterbindinger inn
+    igjen. Fremdrift: `GET .../zigbee/pairing` -> `purpose`. Se docs/api/app_api.md."""
+    _get_system_or_404(systemId)
+    accounts.require_manage_devices(account)
+    await _get_zigbee_device_or_error(deviceId)
+    purpose = {"type": "repair", "device_id": deviceId, "status": "waiting", "started_by": account.id}
+    return await _start_pairing(systemId, account, (body or RepairDeviceRequest()).duration_seconds, purpose)
+
+
+@app.post(
+    "/systems/{systemId}/devices/{deviceId}/replace",
+    tags=["app"],
+    operation_id="replaceDevice",
+)
+async def replace_device(
+    systemId: str, deviceId: str, account: CurrentAccount, body: ReplaceDeviceRequest | None = None
+) -> dict:
+    """Erstatt en Zigbee-enhet med en ny: den nye tar over navn, rom, bindinger/grupper,
+    historikk (insights) og plassen i automasjoner, og den gamle fjernes fra nettverket."""
+    _get_system_or_404(systemId)
+    accounts.require_manage_devices(account)
+    body = body or ReplaceDeviceRequest()
+    await _get_zigbee_device_or_error(deviceId)
+    if body.new_device_id:
+        try:
+            return await _replace_device(systemId, deviceId, body.new_device_id, account.id)
+        except ReplacementError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+    purpose = {"type": "replace", "device_id": deviceId, "status": "waiting", "started_by": account.id}
+    return await _start_pairing(systemId, account, body.duration_seconds, purpose)
+
+
+@app.get(
+    "/systems/{systemId}/zigbee/pairing",
+    tags=["app"],
+    operation_id="getZigbeePairing",
+)
+async def get_zigbee_pairing(systemId: str, account: CurrentAccount) -> dict:
+    """Gjeldende (eller siste) paringsøkt. `404` hvis ingen økt er startet siden gateway-start."""
+    _get_system_or_404(systemId)
+    accounts.require_manage_devices(account)
+    session = pairing_manager.snapshot()
+    if session is None:
+        raise HTTPException(status_code=404, detail="No pairing session")
+    return await _enrich_pairing_session(systemId, session)
+
+
+@app.delete(
+    "/systems/{systemId}/zigbee/pairing",
+    tags=["app"],
+    operation_id="stopZigbeePairing",
+)
+async def stop_zigbee_pairing(systemId: str, account: CurrentAccount) -> dict:
+    """Avbryter paring og lukker join-vinduet umiddelbart. Trygt å kalle uten aktiv økt."""
+    _get_system_or_404(systemId)
+    accounts.require_manage_devices(account)
+    session = await pairing_manager.stop()
+    if session is None:
+        return {"state": "idle", "devices": []}
+    return await _enrich_pairing_session(systemId, session)
+
+
+# ---------------------------------------------------------------------------
+# Direkte binding (bryter -> enheter/gruppe) og enhetsgrupper - se switch_bindings.py og
+# docs/api/app_api.md#switch-bindings
+# ---------------------------------------------------------------------------
+
+def _binding_http_error(exc: BindingError) -> HTTPException:
+    return HTTPException(status_code=exc.status_code, detail=exc.detail)
+
+
+def _parse_group_id(group_id: str) -> int:
+    try:
+        return int(group_id)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Device group not found")
+
+
+@app.get(
+    "/systems/{systemId}/devices/{deviceId}/bindings",
+    tags=["app"],
+    operation_id="getSwitchBindings",
+)
+async def get_switch_bindings(systemId: str, deviceId: str, user: CurrentUser) -> dict:
+    """Kanalene på en bryter og hva hver kanal styrer direkte. Poll denne mens appen viser
+    vekke-animasjonen: `status` går fra `pending` til `bound` når bryteren har bekreftet."""
+    _get_system_or_404(systemId)
+    try:
+        return await switch_bindings.describe(state_store, systemId, deviceId)
+    except BindingError as exc:
+        raise _binding_http_error(exc)
+
+
+@app.get(
+    "/systems/{systemId}/devices/{deviceId}/bindings/candidates",
+    tags=["app"],
+    operation_id="getSwitchBindingCandidates",
+)
+async def get_switch_binding_candidates(systemId: str, deviceId: str, user: CurrentUser) -> dict:
+    """Enheter (lys, relé, plugger) og enhetsgrupper bryteren kan bindes mot."""
+    _get_system_or_404(systemId)
+    try:
+        return await switch_bindings.candidates(state_store, systemId, deviceId)
+    except BindingError as exc:
+        raise _binding_http_error(exc)
+
+
+class SetSwitchBindingRequest(BaseModel):
+    """Enten `device_ids` (én eller flere enheter) eller `group_id` (en enhetsgruppe)."""
+
+    device_ids: list[str] | None = None
+    group_id: str | None = None
+
+    model_config = {"json_schema_extra": {"example": {"device_ids": ["a1b2c3"]}}}
+
+
+@app.put(
+    "/systems/{systemId}/devices/{deviceId}/bindings/{channel}",
+    tags=["app"],
+    operation_id="setSwitchBinding",
+)
+async def set_switch_binding(
+    systemId: str, deviceId: str, channel: int, body: SetSwitchBindingRequest, account: CurrentAccount
+) -> dict:
+    """Binder en bryterkanal mot enheter eller en enhetsgruppe. Svarer med hele bryteren
+    (samme form som `GET .../bindings`). Er kanalen `pending`, må bryteren vekkes."""
+    _get_system_or_404(systemId)
+    accounts.require_manage_devices(account)
+    if (body.group_id is None) == (body.device_ids is None):
+        raise HTTPException(status_code=400, detail="Send either device_ids or group_id")
+    if body.device_ids is not None and not body.device_ids:
+        raise HTTPException(status_code=400, detail="device_ids must not be empty - use DELETE to unbind")
+    try:
+        return await switch_bindings.set_channel(
+            state_store,
+            systemId,
+            deviceId,
+            channel,
+            device_ids=body.device_ids,
+            group_id=_parse_group_id(body.group_id) if body.group_id is not None else None,
+        )
+    except BindingError as exc:
+        raise _binding_http_error(exc)
+
+
+@app.delete(
+    "/systems/{systemId}/devices/{deviceId}/bindings/{channel}",
+    tags=["app"],
+    operation_id="deleteSwitchBinding",
+)
+async def delete_switch_binding(systemId: str, deviceId: str, channel: int, account: CurrentAccount) -> dict:
+    """Kanalen styrer ingenting lenger direkte. Bryteren trenger ikke vekkes."""
+    _get_system_or_404(systemId)
+    accounts.require_manage_devices(account)
+    try:
+        return await switch_bindings.set_channel(state_store, systemId, deviceId, channel, device_ids=[])
+    except BindingError as exc:
+        raise _binding_http_error(exc)
+
+
+class CreateDeviceGroupRequest(BaseModel):
+    name: str
+    device_ids: list[str] = Field(default_factory=list)
+
+
+class PatchDeviceGroupRequest(BaseModel):
+    name: str | None = None
+    device_ids: list[str] | None = None
+
+
+@app.get("/systems/{systemId}/device-groups", tags=["app"], operation_id="getDeviceGroups")
+async def get_device_groups(systemId: str, user: CurrentUser) -> list:
+    """Enhetsgrupper (`kind: user`) og systemgenererte bryterkanalgrupper (`kind: system`)."""
+    _get_system_or_404(systemId)
+    try:
+        return await switch_bindings.list_groups(state_store, systemId)
+    except BindingError as exc:
+        raise _binding_http_error(exc)
+
+
+@app.post("/systems/{systemId}/device-groups", tags=["app"], operation_id="createDeviceGroup", status_code=201)
+async def create_device_group(systemId: str, body: CreateDeviceGroupRequest, account: CurrentAccount) -> dict:
+    _get_system_or_404(systemId)
+    accounts.require_manage_devices(account)
+    try:
+        return await switch_bindings.create_group(state_store, systemId, body.name, body.device_ids)
+    except BindingError as exc:
+        raise _binding_http_error(exc)
+
+
+@app.patch("/systems/{systemId}/device-groups/{groupId}", tags=["app"], operation_id="patchDeviceGroup")
+async def patch_device_group(
+    systemId: str, groupId: str, body: PatchDeviceGroupRequest, account: CurrentAccount
+) -> dict:
+    """Endrer navn og/eller medlemmer. Brytere som følger gruppen oppdateres automatisk."""
+    _get_system_or_404(systemId)
+    accounts.require_manage_devices(account)
+    try:
+        return await switch_bindings.update_group(
+            state_store, systemId, _parse_group_id(groupId), name=body.name, device_ids=body.device_ids
+        )
+    except BindingError as exc:
+        raise _binding_http_error(exc)
+
+
+@app.delete("/systems/{systemId}/device-groups/{groupId}", tags=["app"], operation_id="deleteDeviceGroup")
+async def delete_device_group(systemId: str, groupId: str, account: CurrentAccount) -> dict:
+    """`409` hvis en bryterkanal følger gruppen."""
+    _get_system_or_404(systemId)
+    accounts.require_manage_devices(account)
+    try:
+        await switch_bindings.delete_group(state_store, systemId, _parse_group_id(groupId))
+    except BindingError as exc:
+        raise _binding_http_error(exc)
     return {"deleted": True}
 
 

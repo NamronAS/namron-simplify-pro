@@ -393,3 +393,70 @@ class ThermostatRegulatorModeTests(unittest.TestCase):
         ids_thermostat, _ = build_capabilities(self._entities(mode="Termostat"))
         self.assertIn("regulator_level", ids_regulator)
         self.assertNotIn("regulator_level", ids_thermostat)
+
+
+class BatterySensorStatusTests(unittest.TestCase):
+    """Namron-sensorer (4512762-65): batteri og sabotasje er `diagnostic` i ZHA, men skal
+    likevel bli capabilities - og automasjoner skal treffe riktig entitet per device_class."""
+
+    @staticmethod
+    def _diag(entity_id, state, device_class):
+        return {**_entity(entity_id, state, {"device_class": device_class}), "entity_category": "diagnostic"}
+
+    def _door(self):
+        return [
+            _entity("binary_sensor.dor_apning", "off", {"device_class": "opening"}),
+            self._diag("binary_sensor.dor_sabotasje", "on", "tamper"),
+            self._diag("sensor.dor_batteri", "87", "battery"),
+            self._diag("sensor.dor_rssi", "-70", "signal_strength"),
+        ]
+
+    def _climate_sensor(self):
+        return [
+            _entity("sensor.bad_temperatur", "21.5", {"device_class": "temperature"}),
+            _entity("sensor.bad_fuktighet", "64", {"device_class": "humidity"}),
+            self._diag("sensor.bad_batteri", "100", "battery"),
+        ]
+
+    def test_door_sensor_gets_contact_tamper_and_battery(self):
+        ids, obj = build_capabilities(self._door())
+        self.assertEqual(ids, ["alarm_contact", "alarm_tamper", "measure_battery"])
+        self.assertFalse(obj["alarm_contact"]["value"])
+        self.assertTrue(obj["alarm_tamper"]["value"])
+        self.assertEqual(obj["measure_battery"]["value"], 87.0)
+
+    def test_status_entities_do_not_change_device_class(self):
+        device_registry = [{"id": "dev-d", "name": "Dør", "manufacturer": "Namron", "model": "Zigbee dør-/vindussensor"}]
+        entities = self._door()
+        entity_registry = [
+            {"entity_id": e["entity_id"], "device_id": "dev-d", "platform": "zha", "unique_id": e["entity_id"],
+             "entity_category": e.get("entity_category")}
+            for e in entities
+        ]
+        states = [{"entity_id": e["entity_id"], "state": e["state"], "attributes": e["attributes"]} for e in entities]
+        (device,) = build_device_payloads(device_registry, entity_registry, states)
+        self.assertEqual(device["class"], "alarm_sensor")
+        self.assertEqual(device["state"], "off")
+
+    def test_watch_picks_entity_by_device_class(self):
+        from app.capabilities import resolve_capability_watch
+
+        self.assertEqual(
+            resolve_capability_watch(self._climate_sensor(), "measure_humidity").entity_id, "sensor.bad_fuktighet"
+        )
+        self.assertEqual(
+            resolve_capability_watch(self._climate_sensor(), "measure_temperature").entity_id, "sensor.bad_temperatur"
+        )
+        self.assertEqual(resolve_capability_watch(self._door(), "alarm_contact").entity_id, "binary_sensor.dor_apning")
+
+    def test_watch_finds_diagnostic_status_entities(self):
+        from app.capabilities import resolve_capability_watch
+
+        self.assertEqual(resolve_capability_watch(self._door(), "alarm_tamper").entity_id, "binary_sensor.dor_sabotasje")
+        self.assertEqual(resolve_capability_watch(self._door(), "measure_battery").entity_id, "sensor.dor_batteri")
+
+    def test_watch_rejects_capability_the_device_does_not_have(self):
+        from app.capabilities import resolve_capability_watch
+
+        with self.assertRaises(CapabilityError):
+            resolve_capability_watch(self._door(), "alarm_water")
