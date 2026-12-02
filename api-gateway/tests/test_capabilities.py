@@ -298,3 +298,65 @@ class DevicePayloadIntegrationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ThermostatRegulatorModeTests(unittest.TestCase):
+    """Namron-termostat i «Effektregulator»-modus: appen skal få %-velger, ikke temperatur."""
+
+    def _entities(self, mode="Effektregulator", level="40", disabled_by=None):
+        climate = _entity("climate.th", "heat", {"temperature": 21.0, "current_temperature": 20.0})
+        control_mode = {
+            **_entity("select.th_styremodus", mode, {"options": ["Termostat", "Effektregulator"]}),
+            "entity_category": "config", "translation_key": "namron_control_mode",
+        }
+        regulator = {
+            **_entity("number.th_effektregulator_niva", level, {"min": 10, "max": 100, "step": 10}),
+            "entity_category": "config", "translation_key": "regulator_percentage",
+            "disabled_by": disabled_by,
+        }
+        return [climate, control_mode, regulator]
+
+    def test_regulator_mode_exposes_regulator_level(self):
+        ids, obj = build_capabilities(self._entities())
+        self.assertIn("regulator_level", ids)
+        self.assertIn("target_temperature", ids)
+        self.assertEqual(obj["regulator_level"]["value"], 40)
+        self.assertEqual((obj["regulator_level"]["min"], obj["regulator_level"]["max"]), (10, 100))
+        self.assertTrue(obj["regulator_level"]["setable"])
+
+    def test_thermostat_mode_has_no_regulator_level(self):
+        ids, _ = build_capabilities(self._entities(mode="Termostat"))
+        self.assertNotIn("regulator_level", ids)
+
+    def test_disabled_level_entity_is_read_only(self):
+        _, obj = build_capabilities(self._entities(disabled_by="integration"))
+        self.assertIsNone(obj["regulator_level"]["value"])
+        self.assertFalse(obj["regulator_level"]["setable"])
+        with self.assertRaises(CapabilityError):
+            resolve_capability_command(self._entities(disabled_by="integration"), "regulator_level", 50)
+
+    def test_write_snaps_to_step_and_targets_number_entity(self):
+        command = resolve_capability_command(self._entities(), "regulator_level", 57)
+        self.assertEqual(
+            command,
+            {
+                "domain": "number",
+                "service": "set_value",
+                "service_data": {"entity_id": "number.th_effektregulator_niva", "value": 60},
+            },
+        )
+
+    def test_write_rejected_outside_regulator_mode(self):
+        with self.assertRaises(CapabilityError):
+            resolve_capability_command(self._entities(mode="Termostat"), "regulator_level", 50)
+
+    def test_out_of_range_level_is_reported_as_no_value(self):
+        _, obj = build_capabilities(self._entities(level="0"))
+        self.assertIsNone(obj["regulator_level"]["value"])
+        self.assertTrue(obj["regulator_level"]["setable"])
+
+    def test_switching_mode_toggles_regulator_level(self):
+        ids_regulator, _ = build_capabilities(self._entities(mode="Effektregulator"))
+        ids_thermostat, _ = build_capabilities(self._entities(mode="Termostat"))
+        self.assertIn("regulator_level", ids_regulator)
+        self.assertNotIn("regulator_level", ids_thermostat)

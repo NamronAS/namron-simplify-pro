@@ -931,6 +931,16 @@ measure/meter/alarm sensor set) is implemented in `api-gateway/app/capabilities.
 `build_capabilities()`/`_TITLES` there when a new device type needs a capability id that doesn't
 exist yet, rather than inventing a one-off top-level field like the legacy fields above did.
 
+**`regulator_level` (thermostat in power-regulator mode).** The Namron thermostat
+(4512795/4512796) can run as a *power regulator* ("Effektregulator", the `namron_control_mode`
+setting): a fixed duty cycle in % of a period, no sensor, so `target_temperature` is ignored by
+the device. While - and only while - the device is in that mode, the gateway adds a
+`regulator_level` capability (`type: number`, `unit: "%"`, `min` 10, `max` 100, `step` 10,
+backed by the quirk's `regulator_percentage` number entity). Its presence is the signal for the
+app to show a %-picker instead of the temperature picker; `target_temperature` stays in the
+list so the device is still classified as a thermostat. Writes snap to `step`. If the level
+entity is disabled in HA, `value` is `null` and `setable` is `false` (writes return `400`).
+
 ### `PUT /systems/{systemId}/devices/{deviceId}/capabilities/{capabilityId}`
 
 Writes a single capability value. This is the preferred write path for the app - it replaces
@@ -960,6 +970,61 @@ magnifying-glass action next to a device's settings, blinking/beeping the physic
 there is no separate identify endpoint. If `capabilities` includes `"button"`, write `true`
 to it via this same endpoint (`PUT .../capabilities/button`) to trigger it; devices without a
 `button` capability don't support this and the app should hide the action rather than call it.
+
+A device's `button` capability also covers HA's identify button when the integration marks it
+`diagnostic` (ZHA does) - it is recognised by `device_class: identify`.
+
+### Device settings (`settings`)
+
+Every device in `GET /systems/{systemId}/devices[/{deviceId}]` carries a `settings` array: the
+device's own configuration options and diagnostics, as opposed to `capabilities` which describe
+what the device *does*. They come from HA's `entity_category`: `config` entities are settings,
+`diagnostic` entities are read-only device info. For Namron's own Zigbee devices these are the
+entities the ZHA quirks mark `EntityType.CONFIG`/`DIAGNOSTIC` (`zha_quirks/quirks/`), so titles,
+ranges and options come from the quirk and a new quirk's settings appear in the app without an
+app change. Not included: disabled/hidden entities, the identify button (see `button` above) and
+`update` entities (firmware belongs to the OTA flow).
+
+```json
+{
+  "id": "hysteresis",
+  "title": "Hysterese",
+  "category": "config",
+  "type": "number",
+  "value": 1.5,
+  "unit": "°C",
+  "min": 0.5,
+  "max": 5,
+  "step": 0.5,
+  "setable": true,
+  "available": true,
+  "ui_component": "stepper"
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `id` | Stable per device: the quirk's `translation_key`, or a slug of the entity name. Never an HA entity id. |
+| `title` | Display name (from the quirk; Norwegian today regardless of app locale). |
+| `category` | `config` (user-changeable) or `diagnostic` (read-only). |
+| `type` / `ui_component` | `boolean`/`toggle`, `number`/`stepper`, `enum`/`picker` (+ `options: [{id, title}]`), `action`/`button` (no value), or read-only `boolean`/`number`/`string` with `ui_component: "sensor"`. |
+| `setable` | `true` only for `config` switches, numbers, selects and buttons. |
+| `available` | `false` when the device isn't reporting - render disabled; `value` is then `null`. |
+
+Order: `config` first, then `diagnostic`, each alphabetical by `title`.
+
+### `PUT /systems/{systemId}/devices/{deviceId}/settings/{settingId}`
+
+Changes one setting. Body `{ "value": ... }` - `boolean` for toggles, number for steppers, an
+option `id` for pickers, `null`/omitted for actions. The gateway validates against the setting's
+`type`, `min`/`max` and `options` before calling HA, then re-reads the device and returns the
+**updated** setting object.
+
+Errors:
+- `404` if the device or setting id doesn't exist on that device
+- `400` if the setting is read-only, unavailable, or the value is invalid (the `detail` message
+  says why and is safe to show the user)
+- `502` if the underlying HA call fails
 
 ### `PATCH /systems/{systemId}/devices/{deviceId}`
 
@@ -1143,6 +1208,10 @@ Errors:
 
 ## Change log
 
+- 2026-12-01: Added `settings` to the app-facing device payload and
+  `PUT /systems/{systemId}/devices/{deviceId}/settings/{settingId}` - see "Device settings". Device
+  type/capabilities now ignore `config`/`diagnostic` entities (a Namron thermostat with many config
+  switches was classified as a switch); the identify button is still found via `device_class: identify`.
 - 2026-11-30: Rooms can be created without a floor (`floor_id` optional on
   `POST .../rooms`). Added the first-run room setup guide endpoints
   (`GET/PUT /systems/{systemId}/room-setup`, `POST .../room-setup/skip`) - see "Room setup

@@ -10,6 +10,8 @@ Endepunkter Flutter-appen bruker:
   POST /services/call       – styr enheter (kall HA-service)
   PUT  /systems/{id}/devices/{id}/capabilities/{capabilityId}
                              – capability-basert styring (foretrukket app-flate, se capabilities.py)
+  PUT  /systems/{id}/devices/{id}/settings/{settingId}
+                             – endre én enhetsinnstilling (config-entitet, se device_settings.py)
   PATCH /systems/{id}/devices/{id}
                              – rename/flytt rom/ikon-override for en enhet (navn+rom skrives til
                                HA sitt DeviceRegistry, ikon er gatewayens eneste egne enhetsstate)
@@ -60,6 +62,7 @@ from app import accounts
 from app.auth import get_current_account, get_current_user, router as auth_router
 from app.automation_compiler import CompileContext, CompileError
 from app.capabilities import CapabilityError, resolve_capability_command
+from app.device_settings import SettingError, resolve_setting_command
 from app.cloud_connector import cloud_connector
 from app.state_store import state_store
 
@@ -917,6 +920,67 @@ async def set_device_capability_value(
     if updated_capability is None:
         raise HTTPException(status_code=502, detail="Capability missing from device after write")
     return updated_capability
+
+
+class SetDeviceSettingRequest(BaseModel):
+    # `None` for action-innstillinger (knapper) - verdien ignoreres da.
+    value: bool | int | float | str | None = None
+
+    model_config = {"json_schema_extra": {"example": {"value": 21.5}}}
+
+
+@app.put(
+    "/systems/{systemId}/devices/{deviceId}/settings/{settingId}",
+    tags=["app"],
+    operation_id="setDeviceSettingValue",
+)
+async def set_device_setting_value(
+    systemId: str,
+    deviceId: str,
+    settingId: str,
+    body: SetDeviceSettingRequest,
+    user: CurrentUser,
+) -> dict:
+    """Endrer én enhetsinnstilling (`device.settings[]`) og returnerer den oppdaterte innstillingen.
+
+    Innstillinger er HA sine config-entiteter (bryter/tall/valg/knapp) - se `device_settings.py`.
+    Verdien valideres mot innstillingens type, min/maks og gyldige valg før den sendes til HA.
+    """
+    _get_system_or_404(systemId)
+    try:
+        devices = await ha.get_devices()
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"HA utilgjengelig: {exc}")
+
+    device = next((d for d in devices if d.get("id") == deviceId), None)
+    if device is None:
+        raise HTTPException(status_code=404, detail="Device not found")
+
+    try:
+        command = resolve_setting_command(device.get("entities") or [], settingId, body.value)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Setting not found on device")
+    except SettingError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    logger.info(
+        "Enhetsinnstilling endres",
+        extra={"device_id": deviceId, "setting_id": settingId, "user": user},
+    )
+    try:
+        await ha.call_service(command["domain"], command["service"], command["service_data"])
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"HA service-kall feilet: {exc}")
+
+    try:
+        refreshed_devices = await ha.get_devices()
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"HA utilgjengelig: {exc}")
+    refreshed_device = next((d for d in refreshed_devices if d.get("id") == deviceId), None)
+    updated = next((s for s in (refreshed_device or {}).get("settings", []) if s.get("id") == settingId), None)
+    if updated is None:
+        raise HTTPException(status_code=502, detail="Setting missing from device after write")
+    return updated
 
 
 @app.get("/states", tags=["smarthjem"])

@@ -54,6 +54,7 @@ _TITLES: dict[str, str] = {
     "light_temperature": "Fargetemperatur",
     "light_mode": "Fargemodus",
     "target_temperature": "Måltemperatur",
+    "regulator_level": "Effektnivå",
     "measure_temperature": "Måletemperatur",
     "thermostat_mode": "Driftsmodus",
     "measure_humidity": "Luftfuktighet",
@@ -337,6 +338,51 @@ def _build_fan_capabilities(attrs: dict[str, Any], state: str | None) -> dict[st
     return caps
 
 
+# Namron-termostaten (4512795/4512796) kan stå i «Effektregulator»-modus: fast pådrag i % av
+# en periode, uten føler. Da betyr settpunktet ingenting, og appen skal vise en %-velger i
+# stedet. Modusen og nivået er config-entiteter fra ZHA-quirken (translation_key under).
+_CONTROL_MODE_KEY = "namron_control_mode"
+_CONTROL_MODE_REGULATOR = "Effektregulator"
+_REGULATOR_LEVEL_KEY = "regulator_percentage"
+
+
+def _find_by_translation_key(entities: list[dict[str, Any]], key: str) -> dict[str, Any] | None:
+    return next((entity for entity in entities if entity.get("translation_key") == key), None)
+
+
+def is_regulator_mode(entities: list[dict[str, Any]]) -> bool:
+    mode = _find_by_translation_key(entities, _CONTROL_MODE_KEY)
+    return mode is not None and mode.get("state") == _CONTROL_MODE_REGULATOR
+
+
+def _regulator_level_entity(entities: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Nivå-entiteten, men bare hvis den er aktiv i HA (deaktiverte entiteter har ingen state
+    og kan ikke skrives via `number.set_value`)."""
+    entity = _find_by_translation_key(entities, _REGULATOR_LEVEL_KEY)
+    if entity is None or entity.get("disabled_by"):
+        return None
+    return entity
+
+
+def _build_regulator_capability(entities: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if not is_regulator_mode(entities):
+        return None
+    entity = _regulator_level_entity(entities) or {}
+    attrs = entity.get("attributes") if isinstance(entity.get("attributes"), dict) else {}
+    lo = _to_float(attrs.get("min")) or 10
+    hi = _to_float(attrs.get("max")) or 100
+    value = _to_float(entity.get("state"))
+    # Enheten rapporterer 0 før nivået er satt (utenfor 10-100) - ikke en reell verdi.
+    if value is not None and not lo <= value <= hi:
+        value = None
+    return _cap(
+        "regulator_level", value, type_="number",
+        setable=bool(entity) and entity.get("state") != "unavailable", unit="%",
+        min_=lo, max_=hi, step=_to_float(attrs.get("step")) or 10, decimals=0,
+        ui_component="slider",
+    )
+
+
 def primary_entities(entities: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Entitetene som representerer selve enheten - dvs. uten HA `entity_category`.
 
@@ -348,6 +394,17 @@ def primary_entities(entities: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """
     primary = [entity for entity in entities if not entity.get("entity_category")]
     return primary or list(entities)
+
+
+def is_identify_button(entity: dict[str, Any]) -> bool:
+    """HA sin «Identifiser»-knapp (blinker/piper enheten). ZHA merker den `diagnostic`, så den
+    faller utenfor `primary_entities` - men appen bruker den via `button`-capabilityen."""
+    attrs = entity.get("attributes") if isinstance(entity.get("attributes"), dict) else {}
+    return str(entity.get("entity_id") or "").startswith("button.") and attrs.get("device_class") == "identify"
+
+
+def _find_identify_button(entities: list[dict[str, Any]]) -> dict[str, Any] | None:
+    return next((entity for entity in entities if is_identify_button(entity)), None)
 
 
 def build_capabilities(entities: list[dict[str, Any]]) -> tuple[list[str], dict[str, dict[str, Any]]]:
@@ -395,6 +452,16 @@ def build_capabilities(entities: list[dict[str, Any]]) -> tuple[list[str], dict[
         elif domain == "button":
             capabilities_obj["button"] = _cap("button", None, type_="boolean", getable=False, setable=True, ui_component="button")
 
+    if "button" not in capabilities_obj and _find_identify_button(entities) is not None:
+        capabilities_obj["button"] = _cap("button", None, type_="boolean", getable=False, setable=True, ui_component="button")
+
+    # Finnes bare når termostaten står i effektregulator-modus - tilstedeværelsen er selve
+    # signalet til appen om å vise %-velger i stedet for temperaturvelger.
+    if "target_temperature" in capabilities_obj:
+        regulator = _build_regulator_capability(entities)
+        if regulator is not None:
+            capabilities_obj["regulator_level"] = regulator
+
     return sorted(capabilities_obj.keys()), capabilities_obj
 
 
@@ -417,6 +484,7 @@ def resolve_capability_command(
 
     Kaster `CapabilityError` hvis capability-en ikke finnes på enheten eller ikke er skrivbar.
     """
+    all_entities = entities
     entities = primary_entities(entities)
     if capability_id in {"onoff"}:
         entity = _find_entity(entities, "light") or _find_entity(entities, "switch") or _find_entity(entities, "fan")
@@ -469,6 +537,23 @@ def resolve_capability_command(
         return {
             "domain": "climate", "service": "set_temperature",
             "service_data": {"entity_id": entity["entity_id"], "temperature": float(value)},
+        }
+
+    if capability_id == "regulator_level":
+        capability = _build_regulator_capability(all_entities)
+        if capability is None:
+            raise CapabilityError("Termostaten står ikke i effektregulator-modus")
+        entity = _regulator_level_entity(all_entities)
+        if entity is None or not capability["setable"]:
+            raise CapabilityError(
+                "Effektnivå-entiteten er deaktivert eller utilgjengelig i Home Assistant"
+            )
+        lo, hi, step = capability["min"], capability["max"], capability["step"]
+        level = _clamp(float(value), lo, hi)
+        level = _clamp(lo + round((level - lo) / step) * step, lo, hi)
+        return {
+            "domain": "number", "service": "set_value",
+            "service_data": {"entity_id": entity["entity_id"], "value": level},
         }
 
     if capability_id == "thermostat_mode":
@@ -530,7 +615,7 @@ def resolve_capability_command(
         }
 
     if capability_id == "button":
-        entity = _find_entity(entities, "button")
+        entity = _find_entity(entities, "button") or _find_identify_button(all_entities)
         if entity is None:
             raise CapabilityError("Fant ingen button-entitet")
         return {"domain": "button", "service": "press", "service_data": {"entity_id": entity["entity_id"]}}
@@ -587,6 +672,7 @@ def resolve_capability_watch(entities: list[dict[str, Any]], capability_id: str)
     krever skalering (0..1-normalisering) i selve Jinja-uttrykket og er bevisst utelatt til de
     faktisk trengs, fremfor å risikere en subtilt feil terskelverdi i en automasjon.
     """
+    all_entities = entities
     entities = primary_entities(entities)
     if capability_id == "onoff":
         entity = _find_entity(entities, "light") or _find_entity(entities, "switch") or _find_entity(entities, "fan")
@@ -603,7 +689,7 @@ def resolve_capability_watch(entities: list[dict[str, Any]], capability_id: str)
         return CapabilityWatch(entity_id, "boolean", f"states('{entity_id}') == 'locked'")
 
     if capability_id == "button":
-        entity = _find_entity(entities, "button")
+        entity = _find_entity(entities, "button") or _find_identify_button(all_entities)
         if entity is None:
             raise CapabilityError("Fant ingen button-entitet")
         # Ingen meningsfull verdi å lese - kun "changed" (selve trykket) gir mening, se

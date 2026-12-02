@@ -16,6 +16,7 @@ import httpx
 import websockets
 
 from app.capabilities import build_capabilities, infer_device_class, primary_entities
+from app.device_settings import build_settings
 
 logger = logging.getLogger("ha_client")
 
@@ -172,6 +173,12 @@ def build_device_payloads(
                     # `config`/`diagnostic`/None - skiller innstillings-entiteter fra selve
                     # enheten, se `capabilities.primary_entities`.
                     "entity_category": entity.get("entity_category"),
+                    # Til `device_settings.build_settings`: stabil innstillings-id (quirkens
+                    # translation_key), brukerens eget navn, og om entiteten er slått av/skjult.
+                    "translation_key": entity.get("translation_key"),
+                    "name": entity.get("name"),
+                    "disabled_by": entity.get("disabled_by"),
+                    "hidden_by": entity.get("hidden_by"),
                 }
             )
 
@@ -262,6 +269,8 @@ def build_device_payloads(
         capability_ids, capabilities_obj = build_capabilities(entities)
         device_payload["capabilities"] = capability_ids
         device_payload["capabilities_obj"] = capabilities_obj
+        # Enhetsinnstillinger (config) og driftsinfo (diagnostic), se device_settings.py.
+        device_payload["settings"] = build_settings(entities)
 
         payload.append(device_payload)
 
