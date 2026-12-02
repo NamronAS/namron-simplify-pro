@@ -460,3 +460,45 @@ class BatterySensorStatusTests(unittest.TestCase):
 
         with self.assertRaises(CapabilityError):
             resolve_capability_watch(self._door(), "alarm_water")
+
+
+class MotionLastDetectionTests(unittest.TestCase):
+    """Bevegelsessensor 4512763: quirkens `last_motion` (diagnostikk, HA timestamp) blir
+    capability `last_motion` med ISO-tid i UTC - og aldri en innstilling."""
+
+    @staticmethod
+    def _entities(last="2026-12-02T09:15:30+00:00"):
+        return [
+            _entity("binary_sensor.gang_bevegelse", "off", {"device_class": "motion"}),
+            {
+                **_entity("sensor.gang_siste_bevegelse", last, {"device_class": "timestamp"}),
+                "entity_category": "diagnostic",
+                "translation_key": "last_motion",
+            },
+            {**_entity("sensor.gang_batteri", "84", {"device_class": "battery"}), "entity_category": "diagnostic"},
+        ]
+
+    def test_last_motion_is_iso_utc_timestamp(self):
+        ids, obj = build_capabilities(self._entities("2026-12-02T10:15:30+01:00"))
+        self.assertEqual(ids, ["alarm_motion", "last_motion", "measure_battery"])
+        self.assertEqual(obj["last_motion"]["value"], "2026-12-02T09:15:30+00:00")
+        self.assertEqual(obj["last_motion"]["type"], "timestamp")
+        self.assertEqual(obj["last_motion"]["title"], "Siste bevegelse")
+        self.assertFalse(obj["last_motion"]["setable"])
+
+    def test_no_detection_yet_gives_null(self):
+        for state in ("unknown", "unavailable", None, "ikke-en-dato"):
+            _, obj = build_capabilities(self._entities(state))
+            self.assertIsNone(obj["last_motion"]["value"], state)
+
+    def test_timestamp_sensor_without_quirk_key_is_ignored(self):
+        entities = self._entities()
+        entities[1]["translation_key"] = "last_seen"
+        ids, _ = build_capabilities(entities)
+        self.assertNotIn("last_motion", ids)
+
+    def test_last_motion_not_listed_as_setting(self):
+        from app.device_settings import build_settings
+
+        ids = {s["id"] for s in build_settings(self._entities())}
+        self.assertNotIn("last_motion", ids)

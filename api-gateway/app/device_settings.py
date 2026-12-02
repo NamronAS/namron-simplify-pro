@@ -62,6 +62,9 @@ _SYNC_STATUS_IDS = {_PENDING_SETTINGS_ID, _SYNC_ERROR_ID}
 # Bindingsstatus fra bryternes bindingskø (namron_binding.py) - vises i bryterbildet via
 # `.../bindings`, aldri som innstillinger. Se switch_bindings.py.
 _BINDING_STATUS_IDS = {"bindings", "binding_error"}
+# Diagnostikk-sensorer som appen får som capability i stedet (se capabilities.py,
+# `_SENSOR_TRANSLATION_KEY_MAP`) - en rå ISO-tid hører ikke hjemme i innstillingslisten.
+_CAPABILITY_STATUS_IDS = {"last_motion"}
 _NO_SYNC_VALUE = {"", "ingen", "unknown", "unavailable", None}
 
 
@@ -142,7 +145,7 @@ def _setting_entities(
         base = str(entity.get("translation_key") or _slug(_title(entity)))
         if base in _SYNC_STATUS_IDS and not include_sync_status:
             continue
-        if base in _BINDING_STATUS_IDS:
+        if base in _BINDING_STATUS_IDS or base in _CAPABILITY_STATUS_IDS:
             continue
         setting_id, n = base, 2
         while setting_id in used:

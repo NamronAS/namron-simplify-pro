@@ -221,3 +221,49 @@ def test_invalid_temperature_ignored(temperature, raw):
 def test_valid_negative_temperature_kept(temperature):
     temperature.update_attribute(quirk.TEMPERATURE_ID, -1250)
     assert temperature.get(quirk.TEMPERATURE_ID) == -1250
+
+
+# --- Bevegelse: siste deteksjon -----------------------------------------------------------
+
+
+def test_last_motion_set_on_every_detection(motion_zone, monkeypatch):
+    clock = iter([1_700_000_000, 1_700_000_045])
+    monkeypatch.setattr(quirk.time, "time", lambda: next(clock))
+
+    async def _run():
+        motion_zone.update_attribute(quirk.ZONE_STATUS_ID, ZoneStatus.Alarm_1)
+        first = motion_zone.get(quirk.LAST_MOTION_ID)
+        # Ny deteksjon mens bevegelse allerede er på - HA-tilstanden endres ikke, men tiden skal
+        motion_zone.update_attribute(quirk.ZONE_STATUS_ID, ZoneStatus.Alarm_1)
+        return first, motion_zone.get(quirk.LAST_MOTION_ID)
+
+    assert asyncio.run(_run()) == (1_700_000_000, 1_700_000_045)
+
+
+def test_last_motion_untouched_by_clear_and_reset(motion_zone, monkeypatch):
+    monkeypatch.setattr(quirk.time, "time", lambda: 1_700_000_000)
+
+    async def _run():
+        motion_zone.update_attribute(quirk.ZONE_STATUS_ID, ZoneStatus.Alarm_1)
+        monkeypatch.setattr(quirk.time, "time", lambda: 1_800_000_000)
+        await asyncio.sleep(0.05)  # selvnullstilling
+        motion_zone.update_attribute(quirk.ZONE_STATUS_ID, ZoneStatus(0))  # sensoren nullstiller
+
+    asyncio.run(_run())
+    assert motion_zone.get(quirk.LAST_MOTION_ID) == 1_700_000_000
+
+
+def test_last_motion_sensor_entity():
+    (meta,) = [m for m in quirk.namron_motion_sensor.entity_metadata if m.unique_id_suffix == "last_motion"]
+    assert meta.attribute_name == "last_motion"
+    assert meta.device_class == "timestamp"
+    assert meta.entity_type == quirk.EntityType.DIAGNOSTIC
+    assert not [m for m in quirk.namron_door_sensor.entity_metadata if m.unique_id_suffix == "last_motion"]
+
+
+def test_last_motion_converter():
+    from datetime import UTC, datetime
+
+    assert quirk.last_motion_time(None) is None
+    assert quirk.last_motion_time(0) is None
+    assert quirk.last_motion_time(1_700_000_000) == datetime(2023, 11, 14, 22, 13, 20, tzinfo=UTC)

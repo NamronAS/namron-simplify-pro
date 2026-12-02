@@ -14,6 +14,7 @@ Dette er lagt til additivt ved siden av eksisterende `build_device_payloads`-fel
 from __future__ import annotations
 
 import colorsys
+from datetime import UTC, datetime
 from typing import Any
 
 
@@ -85,6 +86,7 @@ _TITLES: dict[str, str] = {
     "alarm_tamper": "Sabotasje",
     "alarm_battery": "Lavt batteri",
     "alarm_generic": "Varsel",
+    "last_motion": "Siste bevegelse",
     "button": "Trykk",
 }
 
@@ -492,6 +494,10 @@ def build_capabilities(entities: list[dict[str, Any]]) -> tuple[list[str], dict[
         state = entity.get("state")
         if capability_id == "measure_battery":
             capabilities_obj[capability_id] = _cap(capability_id, _to_float(state), type_="number", unit="%")
+        elif capability_id == "last_motion":
+            # ISO 8601 i UTC (eller null før første deteksjon). Appen viser relativ tid
+            # («for 12 s siden») og oppdaterer den selv - verdien endres bare ved ny deteksjon.
+            capabilities_obj[capability_id] = _cap(capability_id, _to_iso_timestamp(state), type_="timestamp")
         else:
             capabilities_obj[capability_id] = _cap(capability_id, state == "on", type_="boolean")
 
@@ -518,7 +524,25 @@ def _find_entity(entities: list[dict[str, Any]], domain: str) -> dict[str, Any] 
 
 
 # Statusverdier som ZHA merker `diagnostic`, men som appen likevel skal vise/automatisere på.
-_STATUS_CAPABILITIES = frozenset({"measure_battery", "alarm_tamper", "alarm_battery"})
+_STATUS_CAPABILITIES = frozenset({"measure_battery", "alarm_tamper", "alarm_battery", "last_motion"})
+
+# Quirk-sensorer (translation_key) som gir en egen capability uavhengig av device_class.
+_SENSOR_TRANSLATION_KEY_MAP: dict[str, str] = {
+    "last_motion": "last_motion",  # zha_quirks/quirks/namron_sensors_4512762.py
+}
+
+
+def _to_iso_timestamp(state: Any) -> str | None:
+    """HA sin tidsstempel-state -> ISO 8601 i UTC, ellers None (unknown/unavailable/tom)."""
+    if not isinstance(state, str) or not state:
+        return None
+    try:
+        parsed = datetime.fromisoformat(state)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC).isoformat()
 
 
 def _capability_for_entity(entity: dict[str, Any]) -> str | None:
@@ -527,6 +551,8 @@ def _capability_for_entity(entity: dict[str, Any]) -> str | None:
     domain = entity_id.split(".", 1)[0] if "." in entity_id else ""
     attrs = entity.get("attributes") if isinstance(entity.get("attributes"), dict) else {}
     device_class = attrs.get("device_class") or entity.get("device_class")
+    if domain == "sensor" and entity.get("translation_key") in _SENSOR_TRANSLATION_KEY_MAP:
+        return _SENSOR_TRANSLATION_KEY_MAP[entity["translation_key"]]
     if domain == "sensor":
         mapped = _SENSOR_DEVICE_CLASS_MAP.get(device_class or "")
         return mapped[0] if mapped else None

@@ -1138,6 +1138,20 @@ marks the underlying entities `diagnostic` - for a battery-powered sensor they a
 the device reports, and automations can trigger on them. They never change the device's `class`.
 The battery entity still also appears under `settings` as read-only diagnostics (unchanged).
 
+Motion sensors with the Namron quirk (4512763) also have `last_motion`: the time of the last
+detection, updated on *every* detection - also while `alarm_motion` is already `true`, so it is
+not the same as when `alarm_motion` last changed. `null` until the first detection.
+
+```json
+"last_motion": { "id": "last_motion", "value": "2026-12-02T09:15:30+00:00", "type": "timestamp",
+                 "getable": true, "setable": false, "title": "Siste bevegelse", "unit": null,
+                 "ui_component": "sensor" }
+```
+
+`value` is ISO 8601 in UTC. Show it relative to now («for 12 s siden», «for 4 min siden») and
+tick it on the client - the value itself only changes on a new detection. Not usable as an
+automation target. Not listed under `settings`.
+
 ### Device settings (`settings`)
 
 Every device in `GET /systems/{systemId}/devices[/{deviceId}]` carries a `settings` array: the

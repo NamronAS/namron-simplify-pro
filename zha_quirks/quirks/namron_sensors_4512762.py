@@ -20,10 +20,14 @@ lager hovedentitetene selv. Quirken retter tre ting:
    selvnullstilling `MOTION_RESET_S` etter siste deteksjon. Sender sensoren selv «ingen
    bevegelse», avbrytes timeren - da er quirken uten effekt.
 
+4. **Siste bevegelse.** Bevegelsessensoren får diagnostikk-sensoren `last_motion`
+   (HA `timestamp`): tidspunktet for siste deteksjon, som appen viser som «for 12 s siden».
+
 I tillegg filtreres 4512765 sin ugyldige temperatur (-100,00 °C), som Homey også forkaster.
 
-TODO: verifiser på enhet at de fjernede clustrene faktisk er tomme (særlig Illuminance på
-4512763 - Homey hadde lux tidligere, men har fjernet det for nye enheter).
+4512763 har ingen lysmåling (bekreftet av produkteier 2026-12-02) - Illuminance fjernes.
+
+TODO: verifiser på enhet at de øvrige fjernede clustrene faktisk er tomme.
 TODO: verifiser batteriprosent på 4512763 - Homey fjernet `measure_battery` pga. upresise
 verdier, og Z2M eksponerer ikke batteri for den.
 TODO: avklar om sensoren sender «ingen bevegelse» selv, og om nullstillingstiden bør bli en
@@ -33,8 +37,11 @@ innstilling i appen (Homey: 60-86400 s, standard 300 s).
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
+import time
 from typing import Any, Final
 
+import zigpy.types as t
 from zigpy.zcl.clusters.general import BinaryInput, BinaryOutput, LevelControl
 from zigpy.zcl.clusters.measurement import (
     IlluminanceMeasurement,
@@ -45,7 +52,7 @@ from zigpy.zcl.clusters.measurement import (
 from zigpy.zcl.clusters.security import IasZone
 from zigpy.zcl.foundation import ZCLAttributeDef
 
-from zhaquirks.builder import BinarySensorDeviceClass, EntityType, QuirkBuilder
+from zhaquirks.builder import BinarySensorDeviceClass, EntityType, QuirkBuilder, SensorDeviceClass
 from zhaquirks.clusters import CustomCluster
 
 # Homey-driverne matcher alle disse skrivemåtene - firmwaren har vært levert med flere.
@@ -64,6 +71,9 @@ NAMRON_MANUFACTURERS: Final = (
 MOTION_RESET_S: Final = 120
 
 ZONE_STATUS_ID: Final = IasZone.AttributeDefs.zone_status.id
+# Virtuell: unix-tid (s) for siste deteksjon. Lagres i zigpy sin attributtcache, så den
+# overlever omstart (cachen lastes direkte, ikke via `_update_attribute`).
+LAST_MOTION_ID: Final = 0xFE30
 ALARM_BITS: Final = int(IasZone.ZoneStatus.Alarm_1 | IasZone.ZoneStatus.Alarm_2)
 TAMPER_BIT: Final = int(IasZone.ZoneStatus.Tamper)
 
@@ -89,15 +99,29 @@ def is_tampered(zone_status: Any) -> bool:
     return bool(int(zone_status) & TAMPER_BIT)
 
 
+def last_motion_time(raw: Any) -> datetime | None:
+    """Sensorverdi (HA `timestamp`) for `last_motion`."""
+    if raw is None or int(raw) <= 0:
+        return None
+    return datetime.fromtimestamp(int(raw), tz=UTC)
+
+
 class NamronMotionZone(CustomCluster, IasZone):
-    """IAS Zone som nullstiller bevegelse `reset_s` sekunder etter siste deteksjon.
+    """IAS Zone som nullstiller bevegelse `reset_s` sekunder etter siste deteksjon, og
+    husker tidspunktet for siste deteksjon i `last_motion`.
 
     Hekter seg på `_update_attribute`, så både statusmeldinger (ZHA speiler dem inn i
     `zone_status`) og attributtrapporter fanges. Ved nullstilling beholdes de andre bitene
     (sabotasje, batteri) - bare alarmbitene slås av.
+
+    `last_motion` oppdateres ved *hver* deteksjon - også når bevegelse allerede er på. Da
+    endrer ikke HA-entiteten tilstand, så `last_changed` i HA kan ikke brukes til dette.
     """
 
     reset_s: int = MOTION_RESET_S
+
+    class AttributeDefs(IasZone.AttributeDefs):
+        last_motion: Final = ZCLAttributeDef(id=LAST_MOTION_ID, type=t.uint32_t, access="r")
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -123,6 +147,7 @@ class NamronMotionZone(CustomCluster, IasZone):
         self._cancel_reset()
         if not int(value) & ALARM_BITS:
             return  # sensoren meldte selv «ingen bevegelse»
+        super()._update_attribute(LAST_MOTION_ID, t.uint32_t(int(time.time())))
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -180,6 +205,17 @@ namron_motion_sensor = _tamper(
         *_PHANTOM_CLIMATE,
         IlluminanceMeasurement.cluster_id,
     ).replaces(NamronMotionZone)
+).sensor(
+    NamronMotionZone.AttributeDefs.last_motion.name,
+    IasZone.cluster_id,
+    # Diagnostikk, ikke hovedentitet: ellers ville gatewayen klassifisert sensoren som
+    # `sensor` (tidsstempel) i stedet for `alarm_sensor` (bevegelse).
+    entity_type=EntityType.DIAGNOSTIC,
+    device_class=SensorDeviceClass.TIMESTAMP,
+    attribute_converter=last_motion_time,
+    unique_id_suffix="last_motion",
+    translation_key="last_motion",
+    fallback_name="Siste bevegelse",
 )
 namron_motion_sensor.add_to_registry()
 
