@@ -56,7 +56,7 @@ def test_quirk_registered_for_relay():
 
 
 def test_quirk_does_not_apply_to_other_models():
-    dev = DEVICE_REGISTRY.resolve(_make_device("4512793"))
+    dev = DEVICE_REGISTRY.resolve(_make_device("0000000"))
     assert type(dev) is zigpy.device.Device
 
 
