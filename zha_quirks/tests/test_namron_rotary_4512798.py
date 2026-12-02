@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 from pathlib import Path
 from unittest import mock
@@ -9,6 +10,7 @@ from unittest import mock
 import pytest
 import zigpy.device
 import zigpy.types as t
+from zigpy.zcl import foundation
 from zigpy.zcl.clusters.general import (
     Basic,
     Groups,
@@ -127,3 +129,214 @@ def test_rotation_triggers_use_step_commands(device):
 )
 def test_settings_attributes(device, name, attr_id):
     assert _remote(device).find_attribute(name).id == attr_id
+
+
+# --- Skrivekø (enheten sover) ---
+
+_OK = [[foundation.WriteAttributesStatusRecord(foundation.Status.SUCCESS)]]
+
+
+def test_device_class_is_sleepy_remote(device):
+    assert isinstance(device, quirk.NamronSleepyRemoteDevice)
+
+
+def test_setting_write_is_queued_not_sent(device):
+    remote = _remote(device)
+    with mock.patch.object(remote, "request", mock.AsyncMock(return_value=_OK)) as request:
+        result = asyncio.run(remote.write_attributes({"level_up_step": 10}))
+
+    request.assert_not_called()
+    assert result[0][0].status == foundation.Status.SUCCESS
+    assert remote.pending_writes == {0x0002: 10}
+    # Optimistisk cache: HA/appen viser ny verdi med en gang
+    assert remote.get("level_up_step") == 10
+
+
+def test_queue_flushed_when_device_wakes(device):
+    remote = _remote(device)
+
+    async def _run():
+        with mock.patch.object(remote, "request", mock.AsyncMock(return_value=_OK)) as request:
+            await remote.write_attributes({"level_up_step": 10, "level_color_mode": 1})
+            remote.device_awake()
+            await remote._flush_task
+            return request
+
+    request = asyncio.run(_run())
+    request.assert_awaited_once()
+    assert remote.pending_writes == {}
+
+
+def test_queue_kept_when_device_falls_asleep_again(device):
+    remote = _remote(device)
+
+    async def _run():
+        failing = mock.AsyncMock(side_effect=TimeoutError("ingen ACK"))
+        with mock.patch.object(remote, "request", failing):
+            await remote.write_attributes({"color_temp_up_step": 20})
+            remote.device_awake()
+            await remote._flush_task
+
+    asyncio.run(_run())
+    assert remote.pending_writes == {0x0004: 20}
+
+
+def test_any_packet_from_device_triggers_flush(device):
+    remote = _remote(device)
+    with (
+        mock.patch.object(remote, "device_awake") as awake,
+        mock.patch("zigpy.device.Device.packet_received"),
+    ):
+        device.packet_received(mock.MagicMock())
+    awake.assert_called_once()
+
+
+def test_empty_queue_does_not_send(device):
+    remote = _remote(device)
+
+    async def _run():
+        with mock.patch.object(remote, "request", mock.AsyncMock(return_value=_OK)) as request:
+            remote.device_awake()
+            return request
+
+    asyncio.run(_run()).assert_not_called()
+
+
+# --- Fargetemperatursteg i Kelvin ---
+
+
+@pytest.mark.parametrize(("kelvin", "mired"), [(200, 11), (100, 6), (1000, 55), (300, 17), (500, 28), (150, 8)])
+def test_step_kelvin_to_mired(kelvin, mired):
+    assert quirk.step_kelvin_to_mired(kelvin) == mired
+
+
+def test_factory_default_shows_200_k(device):
+    remote = _remote(device)
+    remote._update_attribute(0x0004, 11)  # rapport/lesing fra enheten
+    assert remote.get("color_temp_up_step_k") == 200
+
+
+def test_kelvin_write_queues_mired_and_keeps_chosen_value(device):
+    remote = _remote(device)
+    with mock.patch.object(remote, "request", mock.AsyncMock(return_value=_OK)) as request:
+        asyncio.run(remote.write_attributes({"color_temp_up_step_k": 300}))
+    request.assert_not_called()
+    assert remote.pending_writes == {0x0004: 17}
+    # 300 K -> 17 mired -> 310 K, men brukeren valgte 300 og skal se 300
+    assert remote.get("color_temp_up_step_k") == 300
+    assert remote.get("color_temp_up_step") == 17
+
+
+def test_device_report_with_other_value_recomputes_kelvin(device):
+    remote = _remote(device)
+    asyncio.run(remote.write_attributes({"color_temp_down_step_k": 300}))
+    remote._update_attribute(0x0005, 28)  # endret fra en annen app
+    assert remote.get("color_temp_down_step_k") == 510
+
+
+def test_kelvin_read_is_answered_locally(device):
+    remote = _remote(device)
+    remote._update_attribute(0x0004, 11)
+    with mock.patch.object(remote, "request", mock.AsyncMock()) as request:
+        success, failure = asyncio.run(remote.read_attributes(["color_temp_up_step_k"]))
+    request.assert_not_called()
+    assert success == {"color_temp_up_step_k": 200}
+    assert failure == {}
+
+
+# --- Lagret kø og synkstatus ---
+
+
+def test_queue_encoding_roundtrip():
+    pending = {0x0002: (10, 5), 0x0004: (17, None)}
+    raw = quirk.encode_queue(pending)
+    assert raw == "2=10:5;4=17:"
+    assert quirk.decode_queue(raw) == pending
+    assert quirk.decode_queue(None) == {}
+    assert quirk.decode_queue("søppel;2=x:1;3=4:") == {0x0003: (4, None)}
+
+
+def test_queue_is_stored_in_local_attribute_with_previous_value(device):
+    remote = _remote(device)
+    remote._update_attribute(0x0002, 5)  # det enheten har
+    asyncio.run(remote.write_attributes({"level_up_step": 10}))
+    asyncio.run(remote.write_attributes({"level_up_step": 12}))
+    # Forrige verdi er fortsatt enhetens 5, ikke den første køverdien 10
+    assert remote.get(quirk.QUEUE_ID) == "2=12:5"
+    assert quirk.pending_setting_ids(remote.get(quirk.QUEUE_ID)) == "namron_level_up_step"
+
+
+def test_queue_survives_restart(device):
+    # zigpy laster attributtcachen fra databasen før quirken brukes
+    remote = _remote(device)
+    remote._update_attribute(quirk.QUEUE_ID, "4=17:11")
+    assert remote.pending_writes == {0x0004: 17}
+
+
+def test_pending_sensor_value():
+    assert quirk.pending_setting_ids("") == "ingen"
+    assert quirk.pending_setting_ids("6=1:0;2=10:5") == "namron_level_up_step,namron_level_color_mode"
+    assert quirk.sync_error_text("") == "ingen"
+
+
+def test_status_attributes_read_locally(device):
+    remote = _remote(device)
+    with mock.patch.object(remote, "request", mock.AsyncMock()) as request:
+        success, failure = asyncio.run(remote.read_attributes(["queued_settings", "sync_error"]))
+    request.assert_not_called()
+    assert success == {"queued_settings": "", "sync_error": ""}
+    assert failure == {}
+
+
+def test_rejected_value_is_dropped_restored_and_reported(device):
+    remote = _remote(device)
+    remote._update_attribute(0x0002, 5)
+    rejected = [[foundation.WriteAttributesStatusRecord(foundation.Status.INVALID_VALUE, 0x0002)]]
+
+    async def _run():
+        request = mock.AsyncMock(side_effect=[rejected, TimeoutError("sovnet")])
+        with mock.patch.object(remote, "request", request):
+            await remote.write_attributes({"level_up_step": 10, "level_down_step": 7})
+            remote.device_awake()
+            await remote._flush_task
+        return request
+
+    request = asyncio.run(_run())
+    assert request.await_count == 2  # skriving + tilbakelesing av den avviste
+    assert remote.pending_writes == {}
+    assert remote.get("level_up_step") == 5  # tilbake til enhetens verdi
+    assert remote.get("level_down_step") == 7  # godtatt
+    assert remote.get(quirk.SYNC_ERROR_ID) == "Steg lysstyrke opp ble avvist av enheten (INVALID_VALUE)"
+
+
+def test_new_write_clears_sync_error(device):
+    remote = _remote(device)
+    remote._update_attribute(quirk.SYNC_ERROR_ID, "gammel feil")
+    asyncio.run(remote.write_attributes({"level_up_step": 10}))
+    assert remote.get(quirk.SYNC_ERROR_ID) == ""
+
+
+def test_value_changed_while_sending_stays_queued(device):
+    remote = _remote(device)
+
+    async def _run():
+        async def slow_ok(*args, **kwargs):
+            # Brukeren endrer igjen mens første sending pågår
+            await remote.write_attributes({"level_up_step": 20})
+            return _OK
+
+        with mock.patch.object(remote, "request", side_effect=slow_ok):
+            await remote.write_attributes({"level_up_step": 10})
+            remote.device_awake()
+            await remote._flush_task
+
+    asyncio.run(_run())
+    assert remote.pending_writes == {0x0002: 20}
+
+
+def test_status_sensors_exposed():
+    meta = {getattr(m, "translation_key", None): m for m in quirk.namron_rotary.entity_metadata}
+    for key in ("pending_settings", "sync_error"):
+        assert meta[key].entity_type.name == "DIAGNOSTIC"
+        # Tekstsensor: ingen enhet (HA krever ellers tallverdi)
+        assert meta[key].unit is None
