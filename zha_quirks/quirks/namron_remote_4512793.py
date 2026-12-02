@@ -19,6 +19,14 @@ Verifisert på enhet 2026-12-02 (bryter bak satt til 3 kanaler):
 - I tillegg sender bryteren vanlige On/Off- og Level-kommandoer på kanalens endepunkt
   (on/off, move/move_with_on_off, stop_with_on_off). Disse er for direkte binding til
   lys og trengs ikke når huben styrer.
+
+Kanalvelgeren bak (1/2/3 kanaler), verifisert 2026-12-02 med 1 kanal:
+- Krever fabrikkreset og ny paring for å byttes.
+- Signaturen er uendret (fortsatt 3 endepunkter) - valget ligger i firmware.
+- Med 1 kanal sendes knappene som knapp 1 (på) og 2 (av), med alle fire handlinger.
+  Knappenumrene følger altså kanal 1, og quirken trenger ikke kjenne modusen.
+- Ulempe: ZHA viser triggere for knapp 3-6 også i 1-kanalsmodus. Antall kanaler kan
+  ikke leses over Zigbee. TODO: spør leverandøren om en attributt for dette.
 """
 
 from __future__ import annotations
