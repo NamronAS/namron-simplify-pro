@@ -870,9 +870,11 @@ Full design rationale lives in `capability-model-proposal.md` in the app repo
 Two additive fields per device:
 
 - `class` - a closed enum (`light`, `socket`, `thermostat`, `windowcoverings`, `sensor`,
-  `alarm_sensor`, `lock`, `fan`, `other`, ...) that the app uses to pick tile design and the
+  `alarm_sensor`, `lock`, `fan`, `remote`, `other`, ...) that the app uses to pick tile design and the
   device-detail page layout. Computed from the device's HA entity domains - see
-  `infer_device_class()` in `api-gateway/app/capabilities.py`.
+  `infer_device_class()` in `api-gateway/app/capabilities.py`. `remote` = battery-powered wall
+  switch / rotary remote (e.g. Namron 4512793, 4512798): no controllable entity, its buttons are
+  events, not state. It has no `onoff` and must not be counted as a switchable "switch".
 - `capabilities` / `capabilities_obj` - a flat list of capability ids plus a map from id to a
   normalized capability object. This is what drives which controls/sensor rows the app actually
   renders, independent of `class`.
@@ -998,7 +1000,8 @@ app change. Not included: disabled/hidden entities, the identify button (see `bu
   "step": 0.5,
   "setable": true,
   "available": true,
-  "ui_component": "stepper"
+  "ui_component": "stepper",
+  "hint": null
 }
 ```
 
@@ -1010,8 +1013,29 @@ app change. Not included: disabled/hidden entities, the identify button (see `bu
 | `type` / `ui_component` | `boolean`/`toggle`, `number`/`stepper`, `enum`/`picker` (+ `options: [{id, title}]`), `action`/`button` (no value), or read-only `boolean`/`number`/`string` with `ui_component: "sensor"`. |
 | `setable` | `true` only for `config` switches, numbers, selects and buttons. |
 | `available` | `false` when the device isn't reporting - render disabled; `value` is then `null`. |
+| `hint` | Optional explanation (string, may contain `\n`) or `null`. When set, show an info icon next to the title that opens it. Norwegian today, like `title`. |
+| `pending` | `true` while a written value is queued for a sleeping device and not yet delivered (see below). `value` already shows the new value. Always `false` for devices without a write queue. |
 
 Order: `config` first, then `diagnostic`, each alphabetical by `title`.
+
+**Sleeping battery devices (`wake_hint`).** The device object also carries `wake_hint` (string,
+may contain `\n`, or `null`). It is set for battery remotes that sleep between button presses
+(Namron 4512793/94, 4512798). For these, a `PUT .../settings/...` returns `200` right away with
+the new value, but the write is queued in the ZHA quirk and only reaches the device the next
+time it wakes (any button press). After a successful change on a device with `wake_hint`, show
+the text in a dialog so the user knows how to wake it. Norwegian today, like `title`.
+
+Delivery status for such devices:
+- While queued, the setting has `pending: true` - show it as "waiting for the device" on the row.
+  It flips to `false` on the next poll after the device wakes and accepts the value. The queue
+  survives a hub restart.
+- If the device rejects a value, the setting goes back to the device's previous value
+  (`pending: false`) and the device object carries `sync_error` (string, Norwegian, e.g.
+  `"Steg lysstyrke opp ble avvist av enheten (INVALID_VALUE)"`). Show it as an error on the
+  settings screen. It is cleared by the next change to that device. `sync_error` is `null`
+  otherwise, and for all devices without a write queue.
+- There is no push when this happens with the app closed - the status is correct the next time
+  the device is fetched.
 
 ### `PUT /systems/{systemId}/devices/{deviceId}/settings/{settingId}`
 
@@ -1208,6 +1232,10 @@ Errors:
 
 ## Change log
 
+- 2026-12-02: Added `class: remote` (battery wall switches / rotary remotes, previously `sensor`)
+  and the optional `hint` field on device settings. Added `wake_hint` on the device object
+  (sleeping battery remotes: setting writes are queued until the device wakes), `pending` on
+  settings and `sync_error` on the device (delivery status for that queue).
 - 2026-12-01: Added `settings` to the app-facing device payload and
   `PUT /systems/{systemId}/devices/{deviceId}/settings/{settingId}` - see "Device settings". Device
   type/capabilities now ignore `config`/`diagnostic` entities (a Namron thermostat with many config

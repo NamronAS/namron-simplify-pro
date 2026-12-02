@@ -296,6 +296,39 @@ class DevicePayloadIntegrationTests(unittest.TestCase):
         self.assertEqual(device["capabilities_obj"]["dim"]["value"], round(128 / 255, 2))
 
 
+class RemoteClassTests(unittest.TestCase):
+    """Batteridrevne brytere (Namron 4512793/4512798) har bare config/diagnostic-entiteter -
+    knappene er ZHA device triggers. De skal bli `remote`, ikke `sensor`."""
+
+    @staticmethod
+    def _payload(entities):
+        device_registry = [{"id": "dev-r", "name": "Bryter", "manufacturer": "Namron", "model": "Simplify trådløs bryter"}]
+        entity_registry = [
+            {"entity_id": eid, "device_id": "dev-r", "platform": "zha", "unique_id": eid, "entity_category": cat}
+            for eid, cat, _ in entities
+        ]
+        states = [{"entity_id": eid, "state": "100", "attributes": attrs} for eid, _, attrs in entities]
+        (device,) = build_device_payloads(device_registry, entity_registry, states)
+        return device
+
+    def test_battery_only_device_is_remote(self):
+        device = self._payload([
+            ("sensor.bryter_batteri", "diagnostic", {"device_class": "battery", "unit_of_measurement": "%"}),
+            ("button.bryter_identifiser", "diagnostic", {"device_class": "identify"}),
+            ("number.bryter_steg", "config", {"min": 1, "max": 100}),
+        ])
+        self.assertEqual(device["class"], "remote")
+        self.assertIn("Trippeltrykk", device["wake_hint"])
+        self.assertIsNone(device["sync_error"])
+
+    def test_sensor_with_measurement_stays_sensor(self):
+        device = self._payload([
+            ("sensor.ute_temperatur", None, {"device_class": "temperature", "unit_of_measurement": "°C"}),
+            ("sensor.ute_batteri", "diagnostic", {"device_class": "battery", "unit_of_measurement": "%"}),
+        ])
+        self.assertEqual(device["class"], "sensor")
+
+
 if __name__ == "__main__":
     unittest.main()
 

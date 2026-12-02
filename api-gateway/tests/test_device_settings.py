@@ -8,7 +8,14 @@ from unittest.mock import AsyncMock
 
 import app.main as main
 from app.capabilities import build_capabilities, resolve_capability_command
-from app.device_settings import SettingError, build_settings, resolve_setting_command
+from app.device_settings import (
+    SettingError,
+    build_settings,
+    pending_setting_ids,
+    resolve_setting_command,
+    sync_error_for,
+    wake_hint_for,
+)
 from app.ha_client import build_device_payloads
 
 
@@ -35,6 +42,67 @@ ENTITIES = [
 
 def _by_id(settings):
     return {s["id"]: s for s in settings}
+
+
+def _rotary_entities(pending="ingen", error="ingen"):
+    return [
+        _e("number.v_steg_opp", "config", "10", {"min": 1, "max": 100, "step": 1, "unit_of_measurement": "%"},
+           original_name="Steg lysstyrke opp", translation_key="namron_level_up_step"),
+        _e("number.v_steg_ned", "config", "5", {"min": 1, "max": 100, "step": 1, "unit_of_measurement": "%"},
+           original_name="Steg lysstyrke ned", translation_key="namron_level_down_step"),
+        _e("sensor.v_venter", "diagnostic", pending, original_name="Venter på enheten",
+           translation_key="pending_settings"),
+        _e("sensor.v_synkfeil", "diagnostic", error, original_name="Synkfeil", translation_key="sync_error"),
+    ]
+
+
+class SyncStatusTests(unittest.TestCase):
+    def test_status_sensors_are_not_settings(self):
+        ids = {s["id"] for s in build_settings(_rotary_entities())}
+        self.assertEqual(ids, {"namron_level_up_step", "namron_level_down_step"})
+
+    def test_pending_flag_per_setting(self):
+        settings = {s["id"]: s for s in build_settings(_rotary_entities(pending="namron_level_up_step"))}
+        self.assertTrue(settings["namron_level_up_step"]["pending"])
+        self.assertFalse(settings["namron_level_down_step"]["pending"])
+
+    def test_nothing_pending(self):
+        for state in ("ingen", "unknown", "unavailable", ""):
+            self.assertEqual(pending_setting_ids(_rotary_entities(pending=state)), set(), state)
+        self.assertFalse(any(s["pending"] for s in build_settings(ENTITIES)))
+
+    def test_sync_error(self):
+        self.assertIsNone(sync_error_for(_rotary_entities()))
+        self.assertIsNone(sync_error_for(ENTITIES))
+        error = "Steg lysstyrke opp ble avvist av enheten (INVALID_VALUE)"
+        self.assertEqual(sync_error_for(_rotary_entities(error=error)), error)
+
+    def test_status_sensor_cannot_be_written(self):
+        with self.assertRaises(KeyError):
+            resolve_setting_command(_rotary_entities(), "pending_settings", 1)
+
+
+class WakeHintTests(unittest.TestCase):
+    def test_sleepy_namron_remotes_have_wake_hint(self):
+        for model in ("Simplify vribryter", "Simplify trådløs bryter"):
+            self.assertIn("Trippeltrykk", wake_hint_for(model), model)
+
+    def test_other_devices_have_none(self):
+        for model in (None, "", "4512795", "Simplify Smart puck dimmer"):
+            self.assertIsNone(wake_hint_for(model), model)
+
+
+class HintTests(unittest.TestCase):
+    def test_hint_set_for_known_setting(self):
+        entity = _e("select.v_mode", "config", "Manuelt", {"options": ["Manuelt", "Automatisk"]},
+                    original_name="Bytte lysstyrke/fargetemperatur", translation_key="namron_level_color_mode")
+        (setting,) = build_settings([entity])
+        self.assertIn("Manuelt:", setting["hint"])
+        self.assertIn("Automatisk:", setting["hint"])
+
+    def test_hint_none_by_default(self):
+        for setting in build_settings(ENTITIES):
+            self.assertIsNone(setting["hint"], setting["id"])
 
 
 class BuildSettingsTests(unittest.TestCase):

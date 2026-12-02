@@ -34,6 +34,7 @@ _DEVICE_TYPE_TO_CLASS = {
     "binary_sensor": "alarm_sensor",
     "lock": "lock",
     "fan": "fan",
+    "remote": "remote",
 }
 
 

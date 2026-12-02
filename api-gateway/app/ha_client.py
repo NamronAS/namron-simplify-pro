@@ -16,7 +16,7 @@ import httpx
 import websockets
 
 from app.capabilities import build_capabilities, infer_device_class, primary_entities
-from app.device_settings import build_settings
+from app.device_settings import build_settings, sync_error_for, wake_hint_for
 
 logger = logging.getLogger("ha_client")
 
@@ -89,6 +89,19 @@ async def _ws_query(message_type: str) -> list:
     return await _ws_command(message_type) or []
 
 
+def _is_remote(entities: list[dict[str, Any]]) -> bool:
+    """Batteridrevet bryter/fjernkontroll: knappene er hendelser (ZHA device triggers), ikke
+    entiteter. Kjennetegn: ingen ukategoriserte entiteter (alt er config/diagnostic), og en
+    batterisensor. En ekte sensor har alltid en ukategorisert måleentitet."""
+    if any(not entity.get("entity_category") for entity in entities):
+        return False
+    return any(
+        str(entity.get("entity_id") or "").startswith("sensor.")
+        and (entity.get("attributes") or {}).get("device_class") == "battery"
+        for entity in entities
+    )
+
+
 def _infer_device_type(device: dict[str, Any], entities: list[dict[str, Any]]) -> str:
     """Foreslår en enkel enhetstype basert på HA-metadata og entiteter.
 
@@ -100,6 +113,10 @@ def _infer_device_type(device: dict[str, Any], entities: list[dict[str, Any]]) -
     som har en sensor-entitet ved siden av sin primære domene-entitet - se
     docs/api/capability-model-proposal.md i app-repoet).
     """
+    # Før domene-sjekken: en bryter har bare config/diagnostic-entiteter, og fallbacken i
+    # `primary_entities` ville ellers gjort den til `sensor` (batteriet).
+    if _is_remote(entities):
+        return "remote"
     entity_domains = sorted(
         {entity.get("entity_id", "").split(".", 1)[0] for entity in primary_entities(entities) if entity.get("entity_id")}
     )
@@ -271,6 +288,8 @@ def build_device_payloads(
         device_payload["capabilities_obj"] = capabilities_obj
         # Enhetsinnstillinger (config) og driftsinfo (diagnostic), se device_settings.py.
         device_payload["settings"] = build_settings(entities)
+        device_payload["wake_hint"] = wake_hint_for(device.get("model"))
+        device_payload["sync_error"] = sync_error_for(entities)
 
         payload.append(device_payload)
 

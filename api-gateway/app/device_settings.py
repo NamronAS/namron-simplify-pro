@@ -27,6 +27,65 @@ _SETTING_DOMAINS = {"switch", "number", "select", "button", "sensor", "binary_se
 
 _UNAVAILABLE = {"unavailable", "unknown", None}
 
+# Forklaringstekst for innstillinger der tittelen ikke er nok, nøkkel = setting-id (quirkens
+# `translation_key`). HA-entiteter har ikke noe beskrivelsesfelt, så teksten kan ikke komme fra
+# quirken - den ligger her ved siden av. Appen viser et info-ikon når `hint` er satt.
+# Norsk, som titlene (samme lokaliseringsbegrensning).
+_HINTS: dict[str, str] = {
+    # Namron vribryter 4512798 (0xE004/0x0006)
+    "namron_level_color_mode": (
+        "Manuelt: bryteren blir værende i siste modus.\n"
+        "Automatisk: bryteren går automatisk tilbake til lysstyrkekontroll etter 10 sekunder."
+    ),
+}
+
+
+# Batteribrytere som sover: skriving legges i kø i quirken og sendes når enheten våkner.
+# Appen viser teksten etter en innstillingsendring, så brukeren vet at endringen ikke er
+# på enheten ennå og hvordan den vekkes. Nøkkel = HA-modell (quirkens friendly_name).
+_WAKE_HINT_NAMRON = (
+    "Bryteren sover for å spare batteri. Endringen er lagret og sendes til bryteren "
+    "neste gang den våkner.\nTrippeltrykk på knappen for å vekke den nå."
+)
+_WAKE_HINTS: dict[str, str] = {
+    "Simplify vribryter": _WAKE_HINT_NAMRON,  # 4512798 / 4512797_98
+    "Simplify trådløs bryter": _WAKE_HINT_NAMRON,  # 4512793 / 4512794
+}
+
+
+# Reserverte setting-id-er (translation_key) for synkstatus fra quirks med skrivekø, se
+# zha_quirks/quirks/namron_rotary_4512798.py. Vises ikke som egne rader: `pending_settings`
+# blir `pending: true` på hver innstilling som venter, `sync_error` blir enhetens `sync_error`.
+_PENDING_SETTINGS_ID = "pending_settings"
+_SYNC_ERROR_ID = "sync_error"
+_SYNC_STATUS_IDS = {_PENDING_SETTINGS_ID, _SYNC_ERROR_ID}
+_NO_SYNC_VALUE = {"", "ingen", "unknown", "unavailable", None}
+
+
+def _sync_value(entities: list[dict[str, Any]], setting_id: str) -> str | None:
+    for found_id, entity in _setting_entities(entities, include_sync_status=True):
+        if found_id == setting_id:
+            state = entity.get("state")
+            return None if state in _NO_SYNC_VALUE else str(state)
+    return None
+
+
+def pending_setting_ids(entities: list[dict[str, Any]]) -> set[str]:
+    """Setting-id-er som er lagt i kø, men ikke levert til (sovende) enhet ennå."""
+    raw = _sync_value(entities, _PENDING_SETTINGS_ID)
+    return {part.strip() for part in raw.split(",") if part.strip()} if raw else set()
+
+
+def sync_error_for(entities: list[dict[str, Any]]) -> str | None:
+    """Siste feil fra skrivekøen (enheten avviste en verdi), eller None."""
+    return _sync_value(entities, _SYNC_ERROR_ID)
+
+
+def wake_hint_for(model: str | None) -> str | None:
+    """Forklaring på hvordan en sovende enhet vekkes, eller None."""
+    return _WAKE_HINTS.get(model or "")
+
+
 class SettingError(CapabilityError):
     """Kastes når en innstillingsskriving ikke kan oversettes til en HA-kommando."""
 
@@ -57,8 +116,13 @@ def _to_number(value: Any) -> float | int | None:
     return int(number) if number.is_integer() else number
 
 
-def _setting_entities(entities: list[dict[str, Any]]) -> list[tuple[str, dict[str, Any]]]:
-    """(setting_id, entity) for hver entitet som skal vises som innstilling, med unike id-er."""
+def _setting_entities(
+    entities: list[dict[str, Any]], *, include_sync_status: bool = False
+) -> list[tuple[str, dict[str, Any]]]:
+    """(setting_id, entity) for hver entitet som skal vises som innstilling, med unike id-er.
+
+    Synkstatus-sensorene (`pending_settings`/`sync_error`) er ikke innstillinger og tas bare
+    med når `include_sync_status` er satt."""
     result: list[tuple[str, dict[str, Any]]] = []
     used: set[str] = set()
     for entity in entities:
@@ -73,6 +137,8 @@ def _setting_entities(entities: list[dict[str, Any]]) -> list[tuple[str, dict[st
         if is_identify_button(entity):
             continue
         base = str(entity.get("translation_key") or _slug(_title(entity)))
+        if base in _SYNC_STATUS_IDS and not include_sync_status:
+            continue
         setting_id, n = base, 2
         while setting_id in used:
             setting_id, n = f"{base}_{n}", n + 1
@@ -96,6 +162,8 @@ def _build_setting(setting_id: str, entity: dict[str, Any]) -> dict[str, Any]:
         "available": available,
         "setable": writable,
         "unit": attrs.get("unit_of_measurement"),
+        "hint": _HINTS.get(setting_id),
+        "pending": False,
     }
 
     if domain in {"switch", "binary_sensor"}:
@@ -143,6 +211,9 @@ def build_settings(entities: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Innstillinger (`config`) først, så diagnostikk - alfabetisk på tittel innen hver gruppe,
     slik at f.eks. alle «Skjerm aktiv: …» havner ved siden av hverandre."""
     settings = [_build_setting(setting_id, entity) for setting_id, entity in _setting_entities(entities)]
+    pending = pending_setting_ids(entities)
+    for setting in settings:
+        setting["pending"] = setting["id"] in pending
     settings.sort(key=lambda s: (_CATEGORIES.index(s["category"]), s["title"].casefold()))
     return settings
 
