@@ -520,3 +520,17 @@ def test_rarely_used_entities_disabled_by_default():
 def test_norwegian_option_labels():
     assert quirk.NamronControlMode(0x01).name == "Effektregulator"
     assert quirk.NamronTheme(0x00).name == "Mørk"
+
+
+def test_local_temperature_is_a_measurement_sensor():
+    # Gir langtidsstatistikk i HA (Innsikt-fanen) - klimakortets attributt gjør ikke det.
+    meta = next(
+        m
+        for m in quirk.namron_thermostat.entity_metadata
+        if getattr(m, "translation_key", None) == "local_temperature"
+    )
+    assert meta.attribute_name == "local_temperature"
+    assert meta.divisor == 100
+    assert meta.state_class == "measurement"
+    assert meta.device_class == "temperature"
+

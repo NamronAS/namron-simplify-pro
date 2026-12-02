@@ -62,6 +62,8 @@ from zhaquirks.builder import (
     NumberDeviceClass,
     QuirkBuilder,
     ReportingConfig,
+    SensorDeviceClass,
+    SensorStateClass,
     UnitOfTemperature,
     UnitOfTime,
 )
@@ -1076,6 +1078,21 @@ namron_thermostat = (
         ),
         translation_key="fault",
         fallback_name="Feil",
+    )
+    # Målt temperatur som egen sensor. Klimakortet har den bare som attributt, og HA lager
+    # ikke langtidsstatistikk av attributter - uten denne har Innsikt-fanen bare noen dagers
+    # temperaturhistorikk (recorderens purge_keep_days). Rapporteringen settes allerede opp
+    # av ZHA sin termostat-handler.
+    .sensor(
+        Thermostat.AttributeDefs.local_temperature.name,
+        _TH_ID,
+        divisor=100,
+        device_class=SensorDeviceClass.TEMPERATURE,
+        state_class=SensorStateClass.MEASUREMENT,
+        unit=UnitOfTemperature.CELSIUS,
+        unique_id_suffix="local_temperature",
+        translation_key="local_temperature",
+        fallback_name="Temperatur",
     )
     .sensor(
         A.mcu_version.name,

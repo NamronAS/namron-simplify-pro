@@ -36,8 +36,8 @@ Concrete structure we can move toward:
 - `GET /systems/{systemId}/automations`
 - `POST /systems/{systemId}/automations`
 - `PATCH /systems/{systemId}/automations/{automationId}`
-- `GET /systems/{systemId}/insights`
-- `GET /systems/{systemId}/insights/{metricId}`
+- `GET /systems/{systemId}/insights/energy`
+- `GET /systems/{systemId}/insights/logs`
 - `GET /systems/{systemId}/dashboard`
 - `GET /events` or `WS /events` for realtime push
 
@@ -671,6 +671,108 @@ Top-level fields:
 `stats` currently includes:
 - `automation_count`
 - `folder_count`
+
+## Insights
+
+### `GET /systems/{systemId}/insights/energy`
+
+kWh per metered device for `[from, to)` - the app's Insights tab. Query params `from`/`to` are
+ISO 8601 with time zone (the app sends UTC); naive values are read as UTC. Defaults to the last
+24 hours. `to` is capped at now.
+
+Source is Home Assistant's recorder statistics, not raw state history. Per device the gateway
+uses an energy meter (`sensor`, device_class `energy`) if there is one - its `change` per period -
+otherwise a power sensor (device_class `power`) - its `mean` W times the period length. Devices
+with neither are left out; consumption is never estimated from rated power.
+
+Resolution:
+- spans over 40 days: daily samples (aligned to the installation's local midnight)
+- otherwise hourly samples, plus 5-minute samples for the hour in progress (HA only writes the
+  hourly statistic once the hour is complete)
+
+Response:
+
+```json
+{
+  "samples": [
+    {"start": "2026-12-02T12:00:00Z", "minutes": 60},
+    {"start": "2026-12-02T13:00:00Z", "minutes": 5}
+  ],
+  "devices": [
+    {
+      "id": "<device id>",
+      "name": "Stuelys",
+      "class": "light",
+      "model": "4512791",
+      "room_id": "stue",
+      "room_name": "Stue",
+      "kwh": [0.012, 0.001]
+    }
+  ]
+}
+```
+
+`samples` is one shared timeline; each device's `kwh` is aligned with it (0 where a device has no
+statistic for that sample). Only samples with data are listed, so the timeline can have gaps - the
+client sums samples into its own hour/day/month buckets. No HA entity ids are exposed.
+
+Errors:
+- `400` if `to` is not after `from`, or the span is over 800 days
+- `502` if HA is unreachable
+
+### `GET /systems/{systemId}/insights/logs`
+
+Everything the devices log besides energy, for `[from, to)` (same query params and defaults as
+`/insights/energy`). One log is one measured thing on one device, keyed `device_id:capability`
+like Homey Insights.
+
+| capability | category | type | source |
+|---|---|---|---|
+| `measure_temperature`, `measure_humidity`, `measure_co2`, `measure_pm25`, `measure_luminance`, `measure_pressure` | `climate` | number | statistics |
+| `target_temperature` (thermostat setpoint) | `climate` | number | history |
+| `measure_battery` | `battery` | number | statistics |
+| `alarm_battery` | `battery` | boolean | history |
+| `alarm_motion`, `alarm_contact`, `heating` (thermostat `hvac_action`), `onoff` (lights/switches) | `activity` | boolean | history |
+| `alarm_smoke`, `alarm_co`, `alarm_water`, `alarm_heat`, `alarm_tamper`, `alarm_problem` | `alarm` | boolean | history |
+
+- **statistics**: HA long-term statistics (sensors with state_class `measurement`), kept forever.
+  Hourly (+ 5-minute for the hour in progress), daily for spans over 40 days.
+- **history**: HA's raw state history, kept for `recorder.purge_keep_days` only (3 days on the
+  Pi 3 config). Requires the `history` integration (in `default_config`, added explicitly to
+  `scripts/pi3/ha-configuration.yaml`). Without it `history_available` is `false` and these logs
+  have no data. Number logs from history are bucketed per hour (time-weighted).
+- A thermostat temperature sensor (quirk) that is newer than the period is back-filled from the
+  climate entity's `current_temperature` history.
+- Diagnostic entities are left out (device temperature, LQI, ...), except battery.
+
+Response:
+
+```json
+{
+  "history_available": true,
+  "logs": [
+    {
+      "id": "<device id>:measure_temperature",
+      "device_id": "<device id>", "device_name": "Termostat", "device_class": "thermostat",
+      "room_id": "bad", "room_name": "Bad",
+      "capability": "measure_temperature", "category": "climate", "type": "number", "unit": "°C",
+      "current": 21.5,
+      "since": "2026-11-30T14:00:00Z",
+      "samples": [{"start": "2026-12-02T12:00:00Z", "minutes": 60, "mean": 21.4, "min": 21.0, "max": 21.8}]
+    },
+    {
+      "id": "<device id>:alarm_motion", "capability": "alarm_motion", "category": "activity",
+      "type": "boolean", "unit": null, "current": false, "since": "2026-12-01T08:00:00Z",
+      "intervals": [{"start": "2026-12-02T07:05:00Z", "end": "2026-12-02T07:07:00Z"}]
+    }
+  ]
+}
+```
+
+`intervals` are the periods a boolean log was on, clipped to the requested range; `end` is null
+while it is still on. `since` is the oldest data in the range. No HA entity ids are exposed.
+
+Errors: as for `/insights/energy`.
 
 ## Favorites
 

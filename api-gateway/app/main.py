@@ -63,6 +63,7 @@ import app.automation_compiler as automation_compiler
 import app.ha_client as ha
 import app.network as network
 from app import accounts, discovery
+from app import energy_history, insights
 from app.auth import get_current_account, get_current_user, router as auth_router
 from app.automation_compiler import CompileContext, CompileError
 from app.capabilities import CapabilityError, resolve_capability_command
@@ -361,6 +362,30 @@ class WeatherRaw(BaseModel):
     last_updated: datetime | None = None
     attributes: dict[str, Any] = Field(default_factory=dict)
     forecast: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class EnergySample(BaseModel):
+    start: datetime
+    minutes: int
+
+
+class EnergyDeviceSeries(BaseModel):
+    id: str
+    name: str
+    class_: str = Field(alias="class", serialization_alias="class")
+    model: str | None = None
+    room_id: str | None = None
+    room_name: str | None = None
+    kwh: list[float]
+
+    model_config = {"populate_by_name": True}
+
+
+class EnergyHistory(BaseModel):
+    """Se energy_history.py: felles `samples`-tidslinje, kWh per enhet justert mot den."""
+
+    samples: list[EnergySample]
+    devices: list[EnergyDeviceSeries]
 
 
 class HomeFavorites(BaseModel):
@@ -2030,6 +2055,86 @@ async def get_weather_raw(systemId: str, user: CurrentUser) -> WeatherRaw:
             forecast=[],
         )
     return WeatherRaw(**live)
+
+
+@app.get(
+    "/systems/{systemId}/insights/energy",
+    response_model=EnergyHistory,
+    response_model_by_alias=True,
+    tags=["app"],
+    operation_id="getEnergyHistory",
+)
+async def get_energy_history(
+    systemId: str,
+    user: CurrentUser,
+    from_at: datetime | None = Query(default=None, alias="from"),
+    to_at: datetime | None = Query(default=None, alias="to"),
+) -> dict:
+    """kWh per målt enhet for [from, to) - Innsikt-fanen. Standard er siste 24 timer.
+
+    Kilde er HA sin recorder-statistikk; enheter uten kWh-måler eller effektsensor er ikke
+    med. Oppløsning: time (+ 5 min for timen som pågår), døgn for perioder over 40 dager.
+    """
+    _get_system_or_404(systemId)
+    now = datetime.now(UTC)
+    to_at = to_at or now
+    from_at = from_at or (to_at - timedelta(hours=24))
+    if to_at.tzinfo is None:
+        to_at = to_at.replace(tzinfo=UTC)
+    if from_at.tzinfo is None:
+        from_at = from_at.replace(tzinfo=UTC)
+    if to_at <= from_at:
+        raise HTTPException(status_code=400, detail="Invalid time range: 'to' must be after 'from'")
+    if to_at - from_at > energy_history.MAX_RANGE:
+        raise HTTPException(status_code=400, detail="Time range too long")
+    try:
+        devices = await ha.get_devices()
+        areas = await ha.get_areas()
+        return await energy_history.get_energy_history(
+            devices, areas, ha.statistics_during_period, from_at, to_at, now
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"HA utilgjengelig: {exc}")
+
+
+@app.get(
+    "/systems/{systemId}/insights/logs",
+    tags=["app"],
+    operation_id="getInsightLogs",
+)
+async def get_insight_logs(
+    systemId: str,
+    user: CurrentUser,
+    from_at: datetime | None = Query(default=None, alias="from"),
+    to_at: datetime | None = Query(default=None, alias="to"),
+) -> dict:
+    """Alle Innsikt-logger utover strøm for [from, to): temperatur, luftfuktighet, batteri,
+    bevegelse, dør/vindu, alarmer, av/på og termostatens settpunkt/«varmer nå». Se insights.py
+    for kilder og format. Standard er siste 24 timer."""
+    _get_system_or_404(systemId)
+    now = datetime.now(UTC)
+    to_at = to_at or now
+    from_at = from_at or (to_at - timedelta(hours=24))
+    if to_at.tzinfo is None:
+        to_at = to_at.replace(tzinfo=UTC)
+    if from_at.tzinfo is None:
+        from_at = from_at.replace(tzinfo=UTC)
+    if to_at <= from_at:
+        raise HTTPException(status_code=400, detail="Invalid time range: 'to' must be after 'from'")
+    if to_at - from_at > energy_history.MAX_RANGE:
+        raise HTTPException(status_code=400, detail="Time range too long")
+    try:
+        devices = await ha.get_devices()
+        areas = await ha.get_areas()
+        return await insights.get_logs(
+            devices, areas, ha.statistics_during_period, ha.history_during_period, from_at, to_at, now
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"HA utilgjengelig: {exc}")
 
 
 @app.get("/users/me/favorites/home", response_model=HomeFavorites, tags=["app"], operation_id="getHomeFavorites")

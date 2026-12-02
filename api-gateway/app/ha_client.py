@@ -380,6 +380,55 @@ async def get_devices() -> list:
     return build_device_payloads(device_registry, entity_registry, states)
 
 
+async def statistics_during_period(
+    *,
+    start_time: datetime,
+    end_time: datetime,
+    statistic_ids: list[str],
+    period: str,
+    types: list[str],
+    units: dict[str, str] | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Recorder-statistikk (`recorder/statistics_during_period`) for Innsikt-fanen, se
+    energy_history.py. `period` er `5minute`/`hour`/`day`/`week`/`month`."""
+    params: dict[str, Any] = {
+        "start_time": start_time.isoformat(),
+        "end_time": end_time.isoformat(),
+        "statistic_ids": statistic_ids,
+        "period": period,
+        "types": types,
+    }
+    if units:
+        params["units"] = units
+    result = await _ws_command("recorder/statistics_during_period", **params)
+    return result if isinstance(result, dict) else {}
+
+
+async def history_during_period(
+    *, start_time: datetime, end_time: datetime, entity_ids: list[str]
+) -> dict[str, list[dict[str, Any]]] | None:
+    """Rå tilstandshistorikk (`history/history_during_period`, komprimert format) for
+    Innsikt-loggene, se insights.py. Attributter er med (termostatens settpunkt og
+    hvac_action ligger der). Returnerer None hvis `history`-integrasjonen ikke er lastet."""
+    try:
+        result = await _ws_command(
+            "history/history_during_period",
+            start_time=start_time.isoformat(),
+            end_time=end_time.isoformat(),
+            entity_ids=entity_ids,
+            include_start_time_state=True,
+            significant_changes_only=False,
+            minimal_response=False,
+            no_attributes=False,
+        )
+    except HACommandError as exc:
+        if exc.code == "unknown_command":
+            logger.warning("HA mangler history-integrasjonen - Innsikt får ikke av/på-historikk")
+            return None
+        raise
+    return result if isinstance(result, dict) else {}
+
+
 async def update_device(device_id: str, fields: dict[str, Any]) -> dict:
     """Oppdaterer en HA-enhet (`config/device_registry/update`) - kalleren avgjør hvilke felt
     som er med. De to appen faktisk skriver til er `name_by_user` (visningsnavn) og `area_id`

@@ -29,6 +29,10 @@ system_health:
 # Radio: ZHA og Bluetooth settes opp via UI når donglene står i.
 bluetooth:
 
+# Lesetilgang til recorderens tilstandshistorikk for Innsikt-fanen (av/på, bevegelse,
+# termostatens settpunkt). Skriver ingenting selv.
+history:
+
 recorder:
   purge_keep_days: 3
   commit_interval: 30   # skriv til databasen hvert 30. s i stedet for hvert sekund
