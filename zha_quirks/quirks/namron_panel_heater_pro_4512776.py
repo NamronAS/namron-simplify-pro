@@ -5,14 +5,13 @@ Sunricher-firmware (ZG9092C), samme familie som panelovnene 5401392-99
 (`namron_panel_heater_540139x.py`), men med PID-regulering og flere moduser.
 
 Kilder: Homey-driveren `drivers/panel-heater` (Namron_Homey) og Z2M `namron.ts`
-(4512776/4512777, lagt til feb. 2026). Ingen interview eller leverandørdokument.
+(4512776/4512777). Homey er Namron sin offisielle driver og gjelder der kildene er
+uenige; Z2M er brukerbidrag. Ingen interview eller leverandørdokument.
 
 Quirken gjør det samme som for 540139x (settpunkt 5-35 °C som konstanter, Sunricher-private
 attributter med produsentkode 0x1224, barnesikring som bryter, temperatur som egen sensor),
 og i tillegg:
 
-- Energimåleren oppgir ikke divisor/multiplikator. Z2M setter dem fast til 10/1, og det gjør
-  quirken også, ellers viser ZHA 10 ganger for høyt energiforbruk.
 - Reguleringsmetode (PID eller hysterese), adaptiv forvarming og PID-parametre (Kp, Ki, Kd).
   PID-parametrene er avanserte og er skjult som standard.
 
@@ -20,14 +19,14 @@ Utelatt med vilje:
 - Moduser utover Av/Varme (Auto, ECO, Frost, P1-P4 via 0x001C og 0x100D). Ukeprogram tas
   i API Gateway. Settes ECO på selve ovnen, rapporterer den System Mode Sleep.
 - PIN-kode (0x100E/0x100F), programvalg (0x1003) og tidssynk.
-- Skjermlysstyrke (0x1000): Z2M sier skrivebeskyttet, Homey skriver 1-5. Uklart, så utelatt.
 
 TODO (verifiser på enhet - ingen testenhet, 2026-12-04):
-- Polaritet: åpent vindu-deteksjon (0x1009) og adaptiv forvarming (0x100C) er 0 = PÅ,
-  1 = AV her (Z2M PRO og Sunricher-manualen). Homey-driveren bruker motsatt, men arver bare
-  den generiske definisjonen. Ikke-PRO (540139x) er testet til 0 = av.
+- Polaritet: åpent vindu-deteksjon (0x1009) og adaptiv forvarming (0x100C) er 0 = av,
+  1 = på (Homey). Z2M PRO bruker motsatt.
 - Modus etter strømbrudd (0x1004): rekkefølge fra Homey (0 = siste modus, 1 = manuell ...).
-- Effekt (0x0B04): ZHA leser divisor selv. Sjekk at effekten er riktig størrelsesorden.
+- Effekt og energi: ZHA leser divisor/multiplikator fra ovnen, som Homey. Z2M setter
+  energi fast til divisor 10 - viser energien 10 ganger for høyt, er det grunnen.
+- Skjermlysstyrke 1-5 (Homey). Z2M sier skrivebeskyttet.
 - PID-parametrenes rekkefølge: Kp 0x2006, Kd 0x2007, Ki 0x2008 (Z2M).
 """
 
@@ -58,14 +57,6 @@ SUNRICHER_MANUFACTURER_CODE: Final = 0x1224
 
 MIN_SETPOINT: Final = 500
 MAX_SETPOINT: Final = 3500
-
-# Energimåleren rapporterer i 0,1 kWh uten å oppgi skala (Z2M: divisor 10, multiplikator 1)
-METERING_DIVISOR: Final = 10
-METERING_MULTIPLIER: Final = 1
-
-# Enum-verdier som betyr «på» / «av» for 0x1009 og 0x100C på PRO (se TODO)
-PRO_ENABLED: Final = 0
-PRO_DISABLED: Final = 1
 
 
 class NamronProPowerUpStatus(t.enum8):
@@ -120,6 +111,8 @@ class NamronPanelHeaterProThermostat(CustomCluster, Thermostat):
     }
 
     class AttributeDefs(Thermostat.AttributeDefs):
+        # 1-5. Enum på lufta, men en tallverdi i praksis.
+        display_brightness: Final = _private(0x1000, t.uint8_t, DataTypeId.enum8)
         display_auto_off: Final = _private(0x1001, t.uint8_t, DataTypeId.enum8)
         power_up_status: Final = _private(0x1004, NamronProPowerUpStatus)
         window_open_check: Final = _private(0x1009, t.uint8_t, DataTypeId.enum8)
@@ -137,15 +130,6 @@ class NamronPanelHeaterProThermostat(CustomCluster, Thermostat):
 
 class NamronPanelHeaterProUserInterface(CustomCluster, UserInterface):
     """Keypad Lockout brukes som barnesikring: 0 = av, 1 = på."""
-
-
-class NamronPanelHeaterProMetering(CustomCluster, Metering):
-    """Energimåler uten egen skala - fast divisor 10 (0,1 kWh)."""
-
-    _CONSTANT_ATTRIBUTES = {
-        Metering.AttributeDefs.divisor.id: METERING_DIVISOR,
-        Metering.AttributeDefs.multiplier.id: METERING_MULTIPLIER,
-    }
 
 
 def is_overheated(value) -> bool | None:
@@ -181,7 +165,6 @@ namron_panel_heater_pro = (
     .friendly_name(manufacturer="Namron", model="Panel Heater PRO")
     .replaces(NamronPanelHeaterProThermostat)
     .replaces(NamronPanelHeaterProUserInterface)
-    .replaces(NamronPanelHeaterProMetering)
     .prevent_default_entity_creation(
         endpoint_id=1, cluster_id=_TH_ID, unique_id_suffix="min_heat_setpoint_limit"
     )
@@ -250,16 +233,12 @@ namron_panel_heater_pro = (
     .switch(
         A.window_open_check.name,
         _TH_ID,
-        on_value=PRO_ENABLED,
-        off_value=PRO_DISABLED,
         translation_key="namron_window_detection",
         fallback_name="Åpent vindu-deteksjon",
     )
     .switch(
         A.adaptive_function.name,
         _TH_ID,
-        on_value=PRO_ENABLED,
-        off_value=PRO_DISABLED,
         translation_key="adaptive_heating",
         fallback_name="Adaptiv forvarming",
     )
@@ -287,6 +266,15 @@ namron_panel_heater_pro = (
         _TH_ID,
         translation_key="power_up_status",
         fallback_name="Modus etter strømbrudd",
+    )
+    .number(
+        A.display_brightness.name,
+        _TH_ID,
+        min_value=1,
+        max_value=5,
+        step=1,
+        translation_key="display_brightness",
+        fallback_name="Skjermlysstyrke",
     )
     .switch(
         A.display_auto_off.name,

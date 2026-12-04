@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import importlib.util
 from pathlib import Path
 from unittest import mock
@@ -60,7 +59,7 @@ def test_clusters_replaced():
     ep = _ep()
     assert isinstance(ep.thermostat, quirk.NamronPanelHeaterProThermostat)
     assert isinstance(ep.thermostat_ui, quirk.NamronPanelHeaterProUserInterface)
-    assert isinstance(ep.smartenergy_metering, quirk.NamronPanelHeaterProMetering)
+    assert type(ep.smartenergy_metering) is Metering
     assert type(ep.electrical_measurement) is ElectricalMeasurement
 
 
@@ -71,19 +70,20 @@ def test_setpoint_range_is_constant_5_to_35():
     assert th.get("ctrl_sequence_of_oper") == ControlSequenceOfOperation.Heating_Only
 
 
-def test_metering_scale_is_fixed():
-    metering = _ep().smartenergy_metering
-    assert metering.get("divisor") == 10
-    assert metering.get("multiplier") == 1
-    with mock.patch.object(metering, "_read_attributes", new=mock.AsyncMock()) as read:
-        success, _ = asyncio.run(metering.read_attributes(["divisor", "multiplier"]))
-    read.assert_not_called()
-    assert success == {"divisor": 10, "multiplier": 1}
+def test_metering_scale_is_read_from_device():
+    """Som Homey: ingen fast skala, ZHA leser divisor/multiplikator."""
+    assert type(_ep().smartenergy_metering) is Metering
+
+
+def test_display_brightness_1_to_5():
+    meta = _meta("display_brightness")
+    assert (meta.min, meta.max, meta.step) == (1, 5, 1)
 
 
 @pytest.mark.parametrize(
     ("name", "attr_id"),
     [
+        ("display_brightness", 0x1000),
         ("display_auto_off", 0x1001),
         ("power_up_status", 0x1004),
         ("window_open_check", 0x1009),
@@ -105,7 +105,7 @@ def test_private_attributes_use_sunricher_code(name, attr_id):
 
 def test_wire_types():
     defs = quirk.NamronPanelHeaterProThermostat.AttributeDefs
-    for name in ("display_auto_off", "window_open_check", "window_open", "adaptive_function"):
+    for name in ("display_brightness", "display_auto_off", "window_open_check", "window_open", "adaptive_function"):
         assert getattr(defs, name).zcl_type == foundation.DataTypeId.enum8
     for name in ("pid_kp", "pid_ki", "pid_kd"):
         assert getattr(defs, name).zcl_type == foundation.DataTypeId.uint16
@@ -115,14 +115,10 @@ def _meta(key):
     return next(m for m in quirk.namron_panel_heater_pro.entity_metadata if m.translation_key == key)
 
 
-@pytest.mark.parametrize("key", ["namron_window_detection", "adaptive_heating"])
-def test_pro_switches_are_inverted(key):
+@pytest.mark.parametrize("key", ["namron_window_detection", "adaptive_heating", "display_auto_off"])
+def test_switch_polarity_follows_homey(key):
+    """Homey (offisiell driver): disabled = 0, enabled = 1."""
     meta = _meta(key)
-    assert (meta.on_value, meta.off_value) == (0, 1)
-
-
-def test_display_auto_off_is_not_inverted():
-    meta = _meta("display_auto_off")
     assert (meta.on_value, meta.off_value) == (1, 0)
 
 
@@ -148,6 +144,7 @@ def test_entities_and_removed_defaults():
         "hysteresis",
         "power_up_status",
         "display_auto_off",
+        "display_brightness",
     } <= keys
     removed = {f.unique_id_suffix for f in builder.disabled_default_entities}
     assert removed >= {"min_heat_setpoint_limit", "max_heat_setpoint_limit", "keypad_lockout"}
