@@ -57,6 +57,7 @@ _TITLES: dict[str, str] = {
     "light_mode": "Fargemodus",
     "target_temperature": "Måltemperatur",
     "regulator_level": "Effektnivå",
+    "thermostat_preset": "Arbeidsmodus",
     "measure_temperature": "Måletemperatur",
     "thermostat_mode": "Driftsmodus",
     "thermostat_action": "Status",
@@ -378,6 +379,33 @@ def _find_by_translation_key(entities: list[dict[str, Any]], key: str) -> dict[s
     return next((entity for entity in entities if entity.get("translation_key") == key), None)
 
 
+# Arbeidsmodus (Manuell/Hjem/Borte/Natt/Ferie) - en vanlig `select` på termostaten (ikke
+# config), som quirken eksponerer med translation_key `work_mode`. Appen viser den som et
+# raskt modusvalg på flisa.
+_PRESET_KEY = "work_mode"
+
+
+def _preset_entity(entities: list[dict[str, Any]]) -> dict[str, Any] | None:
+    entity = _find_by_translation_key(entities, _PRESET_KEY)
+    if entity is None or entity.get("disabled_by") or not str(entity.get("entity_id", "")).startswith("select."):
+        return None
+    return entity
+
+
+def _build_preset_capability(entities: list[dict[str, Any]]) -> dict[str, Any] | None:
+    entity = _preset_entity(entities)
+    if entity is None:
+        return None
+    attrs = entity.get("attributes") if isinstance(entity.get("attributes"), dict) else {}
+    options = [str(option) for option in attrs.get("options") or []]
+    state = entity.get("state")
+    return _cap(
+        "thermostat_preset", None if state in {"unavailable", "unknown", None} else state,
+        type_="enum", setable=state != "unavailable" and bool(options), ui_component="picker",
+        options=[{"id": option, "title": option} for option in options],
+    )
+
+
 def is_regulator_mode(entities: list[dict[str, Any]]) -> bool:
     mode = _find_by_translation_key(entities, _CONTROL_MODE_KEY)
     return mode is not None and mode.get("state") == _CONTROL_MODE_REGULATOR
@@ -403,9 +431,12 @@ def _build_regulator_capability(entities: list[dict[str, Any]]) -> dict[str, Any
     # Enheten rapporterer 0 før nivået er satt (utenfor 10-100) - ikke en reell verdi.
     if value is not None and not lo <= value <= hi:
         value = None
+    # Bare et `number` kan skrives. Namron 4512758/59 (T7E) har nivået som sensor (PI Heating
+    # Demand) - enheten ignorerer skriving, så appen viser det uten skyveknapp.
+    writable = str(entity.get("entity_id", "")).startswith("number.")
     return _cap(
         "regulator_level", value, type_="number",
-        setable=bool(entity) and entity.get("state") != "unavailable", unit="%",
+        setable=writable and entity.get("state") != "unavailable", unit="%",
         min_=lo, max_=hi, step=_to_float(attrs.get("step")) or 10, decimals=0,
         ui_component="slider",
     )
@@ -507,6 +538,9 @@ def build_capabilities(entities: list[dict[str, Any]]) -> tuple[list[str], dict[
         regulator = _build_regulator_capability(entities)
         if regulator is not None:
             capabilities_obj["regulator_level"] = regulator
+        preset = _build_preset_capability(entities)
+        if preset is not None:
+            capabilities_obj["thermostat_preset"] = preset
 
     return sorted(capabilities_obj.keys()), capabilities_obj
 
@@ -645,6 +679,19 @@ def resolve_capability_command(
             "service_data": {"entity_id": entity["entity_id"], "temperature": float(value)},
         }
 
+    if capability_id == "thermostat_preset":
+        capability = _build_preset_capability(all_entities)
+        entity = _preset_entity(all_entities)
+        if capability is None or entity is None:
+            raise CapabilityError("Enheten har ingen arbeidsmodus")
+        option_ids = [option["id"] for option in capability.get("options") or []]
+        if str(value) not in option_ids:
+            raise CapabilityError(f"Ugyldig arbeidsmodus. Gyldige valg: {', '.join(option_ids)}")
+        return {
+            "domain": "select", "service": "select_option",
+            "service_data": {"entity_id": entity["entity_id"], "option": str(value)},
+        }
+
     if capability_id == "regulator_level":
         capability = _build_regulator_capability(all_entities)
         if capability is None:
@@ -748,14 +795,30 @@ class CapabilityWatch:
     - `value_template`: et Jinja-uttrykk (uten `{{ }}`) som gir den normaliserte verdien -
       antar at entiteten finnes og ikke er unavailable/unknown (den sjekken gjøres av kalleren,
       se automation_compiler.py sin Kleene-innpakning).
+    - `attribute`: HA-attributten verdien ligger i (f.eks. `brightness` på et lys), eller `None`
+      når verdien er selve tilstanden. Brukes av "changed"-triggeren så den bare slår til når
+      akkurat denne verdien endres, og forteller at en tallterskel må lese `value_template`
+      i stedet for tilstanden.
+    - `unknown_template`: valgfritt Jinja-uttrykk som er sant når verdien ikke finnes akkurat
+      nå (f.eks. fargetemperatur på et slukket lys) - løvnoden blir da 'unknown' i Kleene-
+      logikken i stedet for å sammenligne mot en falsk 0.
     """
 
-    __slots__ = ("entity_id", "kind", "value_template")
+    __slots__ = ("entity_id", "kind", "value_template", "attribute", "unknown_template")
 
-    def __init__(self, entity_id: str, kind: str, value_template: str) -> None:
+    def __init__(
+        self,
+        entity_id: str,
+        kind: str,
+        value_template: str,
+        attribute: str | None = None,
+        unknown_template: str | None = None,
+    ) -> None:
         self.entity_id = entity_id
         self.kind = kind
         self.value_template = value_template
+        self.attribute = attribute
+        self.unknown_template = unknown_template
 
 
 # capability-id -> (HA-domene å lete etter, kind, value_template-factory(entity_id))
@@ -821,7 +884,37 @@ def resolve_capability_watch(entities: list[dict[str, Any]], capability_id: str)
         if entity is None:
             raise CapabilityError("Fant ingen climate-entitet for target_temperature")
         entity_id = entity["entity_id"]
-        return CapabilityWatch(entity_id, "number", f"state_attr('{entity_id}', 'temperature') | float(0)")
+        return CapabilityWatch(
+            entity_id, "number", f"state_attr('{entity_id}', 'temperature') | float(0)", attribute="temperature"
+        )
+
+    if capability_id == "dim":
+        # Samme skala som capabilities_obj (0..1 = brightness/255). Et slukket lys har ingen
+        # `brightness`-attributt og regnes som 0 - "lysstyrke under 10 %" er da sant, som
+        # brukeren forventer.
+        entity = _find_entity(entities, "light")
+        if entity is None:
+            raise CapabilityError("Fant ingen light-entitet for dim")
+        entity_id = entity["entity_id"]
+        return CapabilityWatch(
+            entity_id, "number",
+            f"(((state_attr('{entity_id}', 'brightness') | float(0)) / 255) | round(2))",
+            attribute="brightness",
+        )
+
+    if capability_id == "light_temperature":
+        # Kelvin, som i capabilities_obj. Et slukket lys har ingen fargetemperatur - da er
+        # verdien ukjent (ikke 0 K, som ville gjort "under 3000 K" sant).
+        entity = _find_entity(entities, "light")
+        if entity is None:
+            raise CapabilityError("Fant ingen light-entitet for light_temperature")
+        entity_id = entity["entity_id"]
+        return CapabilityWatch(
+            entity_id, "number",
+            f"(state_attr('{entity_id}', 'color_temp_kelvin') | float(0))",
+            attribute="color_temp_kelvin",
+            unknown_template=f"state_attr('{entity_id}', 'color_temp_kelvin') is none",
+        )
 
     if capability_id == "measure_temperature":
         # Kan komme fra en ren sensor (direkte state) eller en climate-entitet sin
@@ -835,7 +928,8 @@ def resolve_capability_watch(entities: list[dict[str, Any]], capability_id: str)
         if climate_entity is not None:
             entity_id = climate_entity["entity_id"]
             return CapabilityWatch(
-                entity_id, "number", f"state_attr('{entity_id}', 'current_temperature') | float(0)"
+                entity_id, "number", f"state_attr('{entity_id}', 'current_temperature') | float(0)",
+                attribute="current_temperature",
             )
         raise CapabilityError("Fant ingen entitet for measure_temperature")
 

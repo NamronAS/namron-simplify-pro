@@ -92,6 +92,29 @@ async def _ws_command(message_type: str, **params: Any) -> Any:
         raise
 
 
+async def subscribe_events(event_type: str) -> AsyncIterator[dict[str, Any]]:
+    """Abonnerer på én HA-hendelsestype (`subscribe_events`) og gir videre hver hendelse
+    (`{"event_type", "data", "time_fired", "context"}`) så lenge kalleren itererer. Kaster når
+    tilkoblingen faller - kalleren (f.eks. `notifications.NotificationListener`) kobler til på
+    nytt. Å lukke generatoren lukker WebSocket-en, og HA fjerner da abonnementet selv."""
+    ws_url = _HA_BASE_URL.replace("http://", "ws://").replace("https://", "wss://")
+    ws_url = f"{ws_url}/api/websocket"
+    async with websockets.connect(ws_url, open_timeout=5) as ws:
+        await ws.recv()  # auth_required
+        await ws.send(json.dumps({"type": "auth", "access_token": _HA_TOKEN}))
+        auth_msg = json.loads(await ws.recv())
+        if auth_msg.get("type") != "auth_ok":
+            raise RuntimeError(f"HA WebSocket-autentisering feilet: {auth_msg}")
+        await ws.send(json.dumps({"id": 1, "type": "subscribe_events", "event_type": event_type}))
+        async for raw in ws:
+            msg = json.loads(raw)
+            if msg.get("type") == "result" and not msg.get("success", True):
+                error = msg.get("error") or {}
+                raise HACommandError(str(error), code=error.get("code") if isinstance(error, dict) else None)
+            if msg.get("type") == "event":
+                yield msg.get("event") or {}
+
+
 async def zha_permit_events(duration: int) -> AsyncIterator[dict[str, Any]]:
     """
     Åpner Zigbee-nettverket for nye enheter via ZHA sin egen WebSocket-kommando
@@ -1118,7 +1141,16 @@ async def write_automation(ha_automation_id: str, config: dict[str, Any]) -> dic
     HA sin config-nøkkel/`unique_id`, slik at HA sin egen automasjonsliste og Namron sin aldri
     kolliderer for en bruker som også redigerer automasjoner i HA sin egen UI. NB: dette er
     IKKE entity_id-en - se `_resolve_automation_entity_id` for servicekall."""
-    return await _rest_post(f"/api/config/automation/config/{ha_automation_id}", config)
+    try:
+        return await _rest_post(f"/api/config/automation/config/{ha_automation_id}", config)
+    except httpx.HTTPStatusError as exc:
+        # HA forklarer valideringsfeil i responsen (`{"message": "Message malformed: ..."}`) -
+        # uten den er en 400 umulig å feilsøke fra appen/loggen.
+        try:
+            detail = exc.response.json().get("message") or exc.response.text
+        except ValueError:
+            detail = exc.response.text
+        raise RuntimeError(f"HA avviste automasjonen ({exc.response.status_code}): {detail}") from exc
 
 
 async def _resolve_automation_entity_id(ha_automation_id: str) -> str | None:

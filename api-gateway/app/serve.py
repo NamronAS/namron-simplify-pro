@@ -8,8 +8,13 @@ claim-kode), ellers ville oppstartslogikken gått to ganger. Signalhåndtering e
 uvicorn: hver uvicorn-server installerer og re-sender signaler selv, og med to servere ville den
 første som stoppet drept prosessen før den andre fikk avsluttet pent.
 
-HTTP (8000) beholdes inntil videre for utvikling, eksisterende app-bygg og reverse proxy med
-TLS-terminering. Når appen bruker HTTPS overalt, bindes 8000 til localhost.
+HTTP (8000) beholdes for utvikling, eldre app-bygg og reverse proxy med TLS-terminering. Appen
+spør `/discovery` over HTTPS først, så når alle app-bygg er oppdatert kan HTTP stenges for
+lokalnettet med `GATEWAY_HTTP_HOST=127.0.0.1` (Pi/host-nettverk). Ikke i Mac-compose: med
+docker-bridge når portmappingen bare containerens 0.0.0.0, ikke 127.0.0.1.
+
+Miljøvariabler: `GATEWAY_HOST` (begge, standard 0.0.0.0), `GATEWAY_HTTP_HOST` (bare HTTP,
+standard = GATEWAY_HOST), `GATEWAY_PORT` (8000), `GATEWAY_TLS_PORT` (8443).
 
 Utvikling uten TLS fungerer som før: `uvicorn app.main:app --reload`.
 """
@@ -38,8 +43,14 @@ async def _run() -> None:
     from app import main as gateway
 
     host = os.environ.get("GATEWAY_HOST", "0.0.0.0")
+    http_host = os.environ.get("GATEWAY_HTTP_HOST", host)
+    if not local_tls.tls_enabled() and http_host in {"127.0.0.1", "::1", "localhost"}:
+        # Uten TLS er HTTP eneste vei inn - da ville gatewayen vært utilgjengelig for appen.
+        logger.warning("GATEWAY_HTTP_HOST=%s with TLS disabled: only local clients can reach the gateway", http_host)
     servers = [
-        _Server(uvicorn.Config(gateway.app, host=host, port=int(os.environ.get("GATEWAY_PORT", 8000)), lifespan="on"))
+        _Server(
+            uvicorn.Config(gateway.app, host=http_host, port=int(os.environ.get("GATEWAY_PORT", 8000)), lifespan="on")
+        )
     ]
     if local_tls.tls_enabled():
         material = gateway.init_tls()

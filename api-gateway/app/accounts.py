@@ -198,6 +198,18 @@ def verify_password_login(username: str, password: str) -> dict | None:
     return row
 
 
+def verify_password_login_by_id(account_id: str, password: str) -> dict | None:
+    """Som `verify_password_login`, men for profilvelgeren i appen (konto-ID i stedet for
+    brukernavn)."""
+    row = state_store.get_account(account_id)
+    if not row or not row["password_hash"]:
+        return None
+    _reject_if_inactive(row)
+    if not _pwd_context.verify(password, row["password_hash"]):
+        return None
+    return row
+
+
 def verify_pin_login(account_id: str, pin: str) -> dict | None:
     """Returnerer konto-raden ved match, ellers None. Kaster 423 ved aktiv lockout, 403 hvis
     kontoen er deaktivert."""

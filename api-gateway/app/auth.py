@@ -9,7 +9,9 @@ accounts-tabellen, og faller kun tilbake til det gamle miljøvariabel-innloggede
 samme ånd som "HA-credentials reservert for drift" i docs/api/app_api.md#security-model - ikke
 appens vanlige sluttbrukervei lenger.
 """
+import hashlib
 import os
+import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Annotated
 
@@ -17,12 +19,16 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from jose import JWTError, jwt
 from passlib.context import CryptContext
+from pydantic import BaseModel
 
 from app import accounts
 
 JWT_SECRET = os.environ.get("JWT_SECRET", "change-me-in-production")
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRE_MINUTES = int(os.environ.get("JWT_EXPIRE_MINUTES", "60"))
+# Refresh-tokenet glir fram ved hver bruk: appen forblir innlogget så lenge den brukes, og
+# logges først ut etter så mange dager uten bruk (eller ved manuell utlogging).
+REFRESH_TOKEN_IDLE_DAYS = int(os.environ.get("REFRESH_TOKEN_IDLE_DAYS", "30"))
 
 _GATEWAY_USERNAME = os.environ.get("GATEWAY_USERNAME", "admin")
 _GATEWAY_PASSWORD_HASH = os.environ.get("GATEWAY_PASSWORD_HASH", "")
@@ -46,12 +52,39 @@ def create_access_token(subject: str) -> str:
     return jwt.encode({"sub": subject, "exp": expire}, JWT_SECRET, algorithm=JWT_ALGORITHM)
 
 
-def _token_response(subject: str) -> dict:
+def _hash_refresh_token(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _refresh_idle_lifetime() -> timedelta:
+    return timedelta(days=REFRESH_TOKEN_IDLE_DAYS)
+
+
+def _issue_refresh_token(subject: str) -> str:
+    token = secrets.token_urlsafe(48)
+    accounts.state_store.create_refresh_token(_hash_refresh_token(token), subject, _refresh_idle_lifetime())
+    return token
+
+
+def _token_response(subject: str, refresh_token: str | None = None) -> dict:
+    """Kort access-token (JWT) + langlivet refresh-token. Ved `/auth/refresh` gjenbrukes
+    samme refresh-token (glidende levetid) - nytt utstedes kun ved innlogging."""
     return {
         "access_token": create_access_token(subject),
         "token_type": "bearer",
         "expires_in": JWT_EXPIRE_MINUTES * 60,
+        "refresh_token": refresh_token or _issue_refresh_token(subject),
+        "refresh_expires_in": REFRESH_TOKEN_IDLE_DAYS * 24 * 3600,
     }
+
+
+def _subject_may_refresh(subject: str) -> bool:
+    """Kontoen må fortsatt finnes og være aktiv. Drift-sporet (GATEWAY_USERNAME) har ingen
+    konto-rad og godtas som før."""
+    row = accounts.state_store.get_account(subject)
+    if row:
+        return bool(row["is_active"])
+    return subject == _GATEWAY_USERNAME
 
 
 async def get_current_user(token: Annotated[str, Depends(oauth2_scheme)]) -> str:
@@ -112,6 +145,54 @@ async def login(form: Annotated[OAuth2PasswordRequestForm, Depends()]) -> dict:
         detail="Feil brukernavn eller passord",
         headers={"WWW-Authenticate": "Bearer"},
     )
+
+
+class AccountPasswordLoginRequest(BaseModel):
+    account_id: str
+    password: str
+
+
+class RefreshRequest(BaseModel):
+    refresh_token: str
+
+
+@router.post("/token/account", summary="Logg inn med passord for en valgt profil (konto-ID)")
+async def login_with_account_password(body: AccountPasswordLoginRequest) -> dict:
+    """Samme som `/auth/token`, men identifiserer kontoen med ID fra profilvelgeren
+    (`GET /accounts/profiles`) i stedet for brukernavn - brukernavnet eksponeres ikke der."""
+    account = accounts.verify_password_login_by_id(body.account_id, body.password)
+    if not account:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Feil passord",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return _token_response(account["id"])
+
+
+@router.post("/refresh", summary="Bytt refresh-token mot nytt access-token")
+async def refresh(body: RefreshRequest) -> dict:
+    """Gir nytt access-token og forlenger refresh-tokenets levetid. 401 betyr at innloggingen
+    er utløpt (ubrukt i `REFRESH_TOKEN_IDLE_DAYS`), logget ut eller at kontoen er
+    slettet/deaktivert - appen må da vise innloggingsskjermen."""
+    token_hash = _hash_refresh_token(body.refresh_token)
+    subject = accounts.state_store.use_refresh_token(token_hash, _refresh_idle_lifetime())
+    if not subject or not _subject_may_refresh(subject):
+        if subject:
+            accounts.state_store.revoke_refresh_token(token_hash)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Innloggingen er utløpt",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return _token_response(subject, refresh_token=body.refresh_token)
+
+
+@router.post("/logout", summary="Logg ut: ugyldiggjør refresh-tokenet")
+async def logout(body: RefreshRequest) -> dict:
+    """Idempotent. Access-tokenet er kortlivet og utløper av seg selv."""
+    accounts.state_store.revoke_refresh_token(_hash_refresh_token(body.refresh_token))
+    return {"ok": True}
 
 
 @router.post("/token/pin", summary="Logg inn med PIN (barn-/gjestekonto) og få Bearer-token")

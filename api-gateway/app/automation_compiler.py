@@ -55,6 +55,10 @@ class CompileContext:
     # (typisk enhetens første/primære entitet - "er enheten unavailable" er det samme for
     # alle entiteter på én enhet i praksis).
     primary_entity_id_by_device_id: dict[str, str] = field(default_factory=dict)
+    # Automasjonen som kompileres og systemet den hører til - legges i `simplify_notification`-
+    # hendelsen slik at gatewayen vet hvor et varsel kom fra (se `_compile_push_notification_action`).
+    automation_id: str | None = None
+    system_id: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -151,21 +155,32 @@ def _compile_device_trigger(trigger: dict[str, Any], ctx: CompileContext) -> dic
     cfg: dict[str, Any]
     if comparator == "changed":
         cfg = {"platform": "state", "entity_id": watch.entity_id}
+        if watch.attribute:
+            # Bare når akkurat denne verdien endres (f.eks. lysstyrken), ikke ved hver
+            # attributtendring på entiteten.
+            cfg["attribute"] = watch.attribute
     elif comparator == "is_true":
         cfg = {"platform": "template", "value_template": _as_template(watch.value_template)}
     elif comparator == "is_false":
         cfg = {"platform": "template", "value_template": _as_template(f"not ({watch.value_template})")}
-    elif comparator == "above":
-        cfg = {"platform": "numeric_state", "entity_id": watch.entity_id, "above": trigger["value"]}
-    elif comparator == "below":
-        cfg = {"platform": "numeric_state", "entity_id": watch.entity_id, "below": trigger["value"]}
-    elif comparator == "between":
-        cfg = {
-            "platform": "numeric_state",
-            "entity_id": watch.entity_id,
-            "above": trigger["value_min"],
-            "below": trigger["value_max"],
-        }
+    elif comparator in ("above", "below", "between"):
+        cfg = {"platform": "numeric_state", "entity_id": watch.entity_id}
+        if watch.attribute:
+            # Verdien ligger ikke i tilstanden (et lys er "on", en termostat "heat") -
+            # numeric_state må lese den normaliserte verdien. Uten dette sammenlignet triggeren
+            # f.eks. "heat" med et tall og slo aldri til.
+            expr = watch.value_template
+            if watch.unknown_template:
+                # Ingen verdi (f.eks. slukket lys) -> ikke et tall -> numeric_state slår ikke til.
+                expr = f"none if ({watch.unknown_template}) else ({expr})"
+            cfg["value_template"] = _as_template(expr)
+        if comparator == "above":
+            cfg["above"] = trigger["value"]
+        elif comparator == "below":
+            cfg["below"] = trigger["value"]
+        else:
+            cfg["above"] = trigger["value_min"]
+            cfg["below"] = trigger["value_max"]
     else:
         raise CompileError(f"Ukjent comparator '{comparator}'")
 
@@ -202,10 +217,10 @@ def _leaf_value_expr(node: dict[str, Any], ctx: CompileContext) -> str:
         except CapabilityError:
             return "'unknown'"
         value_expr = _comparator_value_expr(watch.value_template, node)
-        return (
-            f"('unknown' if states('{watch.entity_id}') in ['unknown', 'unavailable'] "
-            f"else ({value_expr}))"
-        )
+        unknown_check = f"states('{watch.entity_id}') in ['unknown', 'unavailable']"
+        if watch.unknown_template:
+            unknown_check = f"{unknown_check} or ({watch.unknown_template})"
+        return f"('unknown' if {unknown_check} else ({value_expr}))"
 
     if node_type == "mode":
         if not ctx.mode_entity_id:
@@ -341,10 +356,23 @@ def _compile_automation_action(step: dict[str, Any], ctx: CompileContext) -> dic
     return {"service": service, "data": {"entity_id": target_entity_id}}
 
 
-def _compile_push_notification_action(step: dict[str, Any]) -> dict[str, Any]:
+# HA-hendelsen et push-varsel kompileres til. Gatewayen lytter på den (app/notifications.py),
+# lagrer varselet lokalt og sender det videre via CloudConnector. Tidligere ble det kompilert til
+# `notify.notify`, som ikke finnes i en standard HA-installasjon - varselet forsvant stille.
+NOTIFICATION_EVENT_TYPE = "simplify_notification"
+
+
+def _compile_push_notification_action(step: dict[str, Any], ctx: CompileContext) -> dict[str, Any]:
+    """En `event`-handling er alltid gyldig i HA (krever ingen notify-integrasjon), og holder
+    selve leveransen i gatewayen - lokal-first: varselet lagres lokalt selv uten internett."""
     return {
-        "service": "notify.notify",
-        "data": {"title": step.get("title", ""), "message": step.get("body", "")},
+        "event": NOTIFICATION_EVENT_TYPE,
+        "event_data": {
+            "title": step.get("title", ""),
+            "body": step.get("body", ""),
+            "automation_id": ctx.automation_id,
+            "system_id": ctx.system_id,
+        },
     }
 
 
@@ -357,7 +385,7 @@ def _compile_action_step(step: dict[str, Any], ctx: CompileContext) -> list[dict
     elif step_type == "automation":
         compiled = _compile_automation_action(step, ctx)
     elif step_type == "push_notification":
-        compiled = _compile_push_notification_action(step)
+        compiled = _compile_push_notification_action(step, ctx)
     else:
         raise CompileError(f"Ukjent action-type '{step_type}'")
 
@@ -386,7 +414,6 @@ def compile_automation(
     ctx: CompileContext,
     *,
     alias: str,
-    labels: list[str] | None = None,
 ) -> dict[str, Any]:
     """Kompilerer en Namron `definition` til en fullstendig HA-automasjonskonfig, klar til å
     skrives via `ha_client.write_automation`. Kaster `CompileError` hvis noe i `definition`
@@ -434,6 +461,7 @@ def compile_automation(
         "actions": actions,
         "mode": "single",
     }
-    if labels:
-        config["labels"] = labels
+    # NB: ingen `labels` her. HA sin automasjonskonfig avviser feltet ("Message malformed:
+    # not a valid option at 'labels'" -> 400) - HA-labels ligger i entitetsregisteret, ikke i
+    # selve konfigen. Namron-mapper forblir ren gateway-metadata.
     return config

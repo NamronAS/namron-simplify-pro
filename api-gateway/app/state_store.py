@@ -217,6 +217,22 @@ class GatewayStateStore:
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_username ON accounts(username);
                 CREATE INDEX IF NOT EXISTS idx_accounts_system_id ON accounts(system_id);
 
+                -- Varsler fra automasjoner (`push_notification`-handlingen, se
+                -- app/notifications.py). Lagres lokalt først - grunnlaget for meldingssenteret
+                -- og det som sendes videre som push via CloudConnector.
+                CREATE TABLE IF NOT EXISTS notifications (
+                  id TEXT PRIMARY KEY,
+                  system_id TEXT NOT NULL,
+                  automation_id TEXT,
+                  automation_name TEXT,
+                  title TEXT NOT NULL,
+                  body TEXT NOT NULL,
+                  created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_notifications_system_created
+                  ON notifications(system_id, created_at);
+
                 -- Gateway-globale nøkkel/verdi-par som ikke hører til et bestemt system,
                 -- f.eks. `installation_id` (se `get_or_create_installation_id`).
                 CREATE TABLE IF NOT EXISTS gateway_meta (
@@ -224,6 +240,19 @@ class GatewayStateStore:
                   value TEXT NOT NULL,
                   updated_at TEXT NOT NULL
                 );
+
+                -- Refresh-tokens for appens innlogging (se app/auth.py). Kun SHA-256-hash av
+                -- tokenet lagres. `expires_at` glir fram ved hver bruk, så en innlogging lever
+                -- så lenge appen brukes og utløper først etter en periode uten bruk.
+                CREATE TABLE IF NOT EXISTS refresh_tokens (
+                  token_hash TEXT PRIMARY KEY,
+                  subject TEXT NOT NULL,
+                  created_at TEXT NOT NULL,
+                  last_used_at TEXT NOT NULL,
+                  expires_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_refresh_tokens_subject ON refresh_tokens(subject);
                 """
             )
             # `CREATE TABLE IF NOT EXISTS` above is a no-op against a database from before
@@ -861,6 +890,60 @@ class GatewayStateStore:
             ).fetchall()
             return [self._row_to_automation_dict(row) for row in rows]
 
+    # Eldre varsler slettes - meldingssenteret er en nylig-logg, ikke et arkiv.
+    NOTIFICATION_KEEP = 500
+
+    def add_notification(
+        self,
+        notification_id: str,
+        system_id: str,
+        title: str,
+        body: str,
+        automation_id: str | None = None,
+        automation_name: str | None = None,
+    ) -> dict:
+        created_at = self._now()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO notifications(id, system_id, automation_id, automation_name, title, body, created_at)
+                VALUES(?, ?, ?, ?, ?, ?, ?)
+                """,
+                (notification_id, system_id, automation_id, automation_name, title, body, created_at),
+            )
+            conn.execute(
+                """
+                DELETE FROM notifications
+                WHERE system_id = ? AND id NOT IN (
+                  SELECT id FROM notifications WHERE system_id = ?
+                  ORDER BY created_at DESC LIMIT ?
+                )
+                """,
+                (system_id, system_id, self.NOTIFICATION_KEEP),
+            )
+        return {
+            "id": notification_id,
+            "automation_id": automation_id,
+            "automation_name": automation_name,
+            "title": title,
+            "body": body,
+            "created_at": created_at,
+        }
+
+    def list_notifications(self, system_id: str, limit: int = 50) -> list[dict]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, automation_id, automation_name, title, body, created_at
+                FROM notifications
+                WHERE system_id = ?
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (system_id, limit),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
     def get_automation(self, system_id: str, automation_id: str) -> dict | None:
         with self._lock, self._connect() as conn:
             row = conn.execute(
@@ -1140,6 +1223,7 @@ class GatewayStateStore:
     def delete_account(self, account_id: str) -> bool:
         with self._lock, self._connect() as conn:
             cur = conn.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
+            conn.execute("DELETE FROM refresh_tokens WHERE subject = ?", (account_id,))
             return cur.rowcount > 0
 
     _ACCOUNT_UPDATE_FIELDS = {
@@ -1211,6 +1295,51 @@ class GatewayStateStore:
                 "UPDATE accounts SET failed_pin_attempts = 0, locked_until = NULL, updated_at = ? WHERE id = ?",
                 (self._now(), account_id),
             )
+
+    # --- Refresh-tokens (se app/auth.py) ---
+
+    def create_refresh_token(self, token_hash: str, subject: str, idle_lifetime: timedelta) -> None:
+        now = datetime.now(UTC)
+        with self._lock, self._connect() as conn:
+            # Rydder bort utløpte tokens samtidig, så tabellen ikke vokser over tid.
+            conn.execute("DELETE FROM refresh_tokens WHERE expires_at < ?", (self._iso(now),))
+            conn.execute(
+                "INSERT INTO refresh_tokens (token_hash, subject, created_at, last_used_at, expires_at)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (token_hash, subject, self._iso(now), self._iso(now), self._iso(now + idle_lifetime)),
+            )
+
+    def use_refresh_token(self, token_hash: str, idle_lifetime: timedelta) -> str | None:
+        """Returnerer `subject` hvis tokenet finnes og ikke er utløpt, og skyver utløpet fram
+        (glidende levetid). Utløpte tokens slettes og gir None."""
+        now = datetime.now(UTC)
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT subject, expires_at FROM refresh_tokens WHERE token_hash = ?", (token_hash,)
+            ).fetchone()
+            if not row:
+                return None
+            if row["expires_at"] < self._iso(now):
+                conn.execute("DELETE FROM refresh_tokens WHERE token_hash = ?", (token_hash,))
+                return None
+            conn.execute(
+                "UPDATE refresh_tokens SET last_used_at = ?, expires_at = ? WHERE token_hash = ?",
+                (self._iso(now), self._iso(now + idle_lifetime), token_hash),
+            )
+            return row["subject"]
+
+    def revoke_refresh_token(self, token_hash: str) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM refresh_tokens WHERE token_hash = ?", (token_hash,))
+
+    def revoke_refresh_tokens_for_subject(self, subject: str) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM refresh_tokens WHERE subject = ?", (subject,))
+
+    @staticmethod
+    def _iso(value: datetime) -> str:
+        # Fast format (alltid mikrosekunder) så strengsammenligning av tidspunkter er korrekt.
+        return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 state_store = GatewayStateStore()

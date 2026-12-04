@@ -75,6 +75,7 @@ from app.cloud_connector import cloud_connector
 from app.state_store import state_store
 from app import device_replacement, discovery, energy_history, insights, local_tls, setup_claim, switch_bindings
 from app.device_replacement import ReplacementError
+from app.notifications import NotificationListener
 from app.switch_bindings import BindingError
 from app.zigbee_pairing import (
     DEFAULT_DURATION_SECONDS as ZIGBEE_DEFAULT_DURATION,
@@ -104,6 +105,12 @@ def _discovery_info() -> discovery.DiscoveryInfo:
 
 _HARDWARE_SERIAL = discovery.read_hardware_serial()
 discovery_advertiser = discovery.DiscoveryAdvertiser(_discovery_info)
+notification_listener = NotificationListener(state_store, state_store.get_or_create_installation_id())
+
+
+def _notifications_enabled() -> bool:
+    # Av i tester/utvikling uten HA, så lytteren ikke spammer reconnect-advarsler.
+    return os.environ.get("NOTIFICATIONS_ENABLED", "true").lower() not in ("0", "false", "no")
 
 # Lokal HTTPS - settes av `init_tls()` fra app/serve.py før serverne starter. `None` når
 # gatewayen kjøres uten TLS (`uvicorn app.main:app --reload`, tester, TLS i reverse proxy).
@@ -141,9 +148,12 @@ async def _lifespan(_app: FastAPI):
     else:
         logger.info("discovery disabled (DISCOVERY_ENABLED=false)")
     _announce_claim_if_unclaimed()
+    if _notifications_enabled():
+        notification_listener.start()
     try:
         yield
     finally:
+        await notification_listener.stop()
         await discovery_advertiser.stop()
 
 
@@ -2692,19 +2702,9 @@ async def _compile_and_sync_automation(system_id: str, automation: dict[str, Any
     ha_automation_id = existing_ha_id or f"namron_{automation['id']}"
     try:
         ctx = await _build_compile_context(system_id)
-        labels: list[str] | None = None
-        folder_id = automation.get("folder_id")
-        if folder_id:
-            folder = next(
-                (f for f in state_store.list_automation_folders(system_id) if f["id"] == folder_id),
-                None,
-            )
-            if folder:
-                labels = [folder["name"]]
-
-        config = automation_compiler.compile_automation(
-            definition, ctx, alias=automation["name"], labels=labels
-        )
+        ctx.automation_id = automation["id"]
+        ctx.system_id = system_id
+        config = automation_compiler.compile_automation(definition, ctx, alias=automation["name"])
         await ha.write_automation(ha_automation_id, config)
         await ha.set_automation_enabled(ha_automation_id, automation.get("enabled", True))
         return {"ha_automation_id": ha_automation_id, "compile_error": None}
@@ -2716,6 +2716,29 @@ async def _compile_and_sync_automation(system_id: str, automation: dict[str, Any
             "ha_automation_id": existing_ha_id,
             "compile_error": f"Klarte ikke nå Home Assistant: {exc}",
         }
+
+
+class AutomationNotification(BaseModel):
+    id: str
+    title: str
+    body: str
+    automation_id: str | None = None
+    automation_name: str | None = None
+    created_at: str
+
+
+@app.get(
+    "/systems/{systemId}/notifications",
+    response_model=list[AutomationNotification],
+    tags=["app"],
+    operation_id="getNotifications",
+)
+async def get_notifications(systemId: str, user: CurrentUser, limit: int = 50) -> list[AutomationNotification]:
+    """Varsler sendt av automasjoner (`push_notification`), nyeste først - lagret lokalt i
+    gatewayen (se app/notifications.py). Grunnlaget for meldingssenteret i appen."""
+    _get_system_or_404(systemId)
+    rows = state_store.list_notifications(systemId, limit=max(1, min(limit, 200)))
+    return [AutomationNotification(**row) for row in rows]
 
 
 @app.get("/systems/{systemId}/automations", response_model=list[Automation], tags=["app"], operation_id="getAutomations")

@@ -200,6 +200,26 @@ class KleeneLogicTests(unittest.TestCase):
         self.assertEqual(render(expr, LIGHT_ON), "true")
         self.assertEqual(render(expr, LIGHT_OFF), "false")
 
+    def test_or_of_and_groups_matches_app_semantics(self):
+        # The app's "Og-grupper": OR( AND(light on, mode home), AND(light off, mode away) ).
+        # One group true -> 'true' (Så), every group false -> 'false' (Ellers).
+        def mode(mode_id):
+            return {"type": "mode", "mode_id": mode_id, "comparator": "is_true"}
+
+        node = {
+            "op": "or",
+            "conditions": [
+                {"op": "and", "conditions": [self._leaf("light.a"), mode("mode_home")]},
+                {"op": "and", "conditions": [self._leaf("light.a", "is_false"), mode("mode_away")]},
+            ],
+        }
+        expr = compile_condition_tree(node, _ctx())
+        self.assertEqual(render(expr, {**LIGHT_ON, **MODE_HOME}), "true")  # group 1
+        self.assertEqual(render(expr, {**LIGHT_OFF, **MODE_HOME}), "false")  # none
+        away = {"input_select.simplify_mode": _entity("input_select.simplify_mode", "mode_away")}
+        self.assertEqual(render(expr, {**LIGHT_OFF, **away}), "true")  # group 2
+        self.assertEqual(render(expr, {**LIGHT_ON, **away}), "false")  # none
+
     def test_empty_group_rejected(self):
         with self.assertRaises(CompileError):
             compile_condition_tree({"op": "and", "conditions": []}, _ctx())
@@ -355,12 +375,12 @@ class CompileAutomationTests(unittest.TestCase):
             "action_true": [{"type": "push_notification", "title": "Hei", "body": "På"}],
             "action_false": [{"type": "push_notification", "title": "Hei", "body": "Av"}],
         }
-        config = compile_automation(definition, _ctx(), alias="Test", labels=["1st"])
+        config = compile_automation(definition, _ctx(), alias="Test")
         [choose_action] = config["actions"]
         self.assertIn("choose", choose_action)
         self.assertNotIn("default", choose_action)
         self.assertEqual(len(choose_action["choose"]), 2)
-        self.assertEqual(config["labels"], ["1st"])
+        self.assertNotIn("labels", config)
 
     def test_condition_with_only_action_true_yields_single_choose_branch(self):
         definition = {
@@ -433,3 +453,62 @@ class CompileAutomationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LightAndClimateWatchTests(unittest.TestCase):
+    """Lysstyrke/fargetemperatur som NÅR/OG, og numeriske triggere på attributter (termostat)."""
+
+    LIGHT = {"entity_id": "light.stue", "state": "on", "attributes": {"brightness": 26, "color_temp_kelvin": 2700, "supported_color_modes": ["color_temp"]}}
+    LIGHT_OFF = {"entity_id": "light.stue", "state": "off", "attributes": {"supported_color_modes": ["color_temp"]}}
+    CLIMATE = {"entity_id": "climate.bad", "state": "heat", "attributes": {"temperature": 22, "current_temperature": 20.5}}
+
+    def _ctx(self):
+        return _ctx(entities_by_device_id={"dev_light": [self.LIGHT], "dev_climate": [self.CLIMATE]})
+
+    def _leaf(self, capability_id, comparator, **values):
+        return {"type": "device", "device_id": "dev_light", "capability_id": capability_id, "comparator": comparator, **values}
+
+    def test_dim_condition_uses_zero_to_one_scale(self):
+        expr = compile_condition_tree(self._leaf("dim", "below", value=0.15), self._ctx())
+        self.assertEqual(render(expr, {"light.stue": self.LIGHT}), "true")  # 26/255 = 0.10
+        self.assertEqual(render(expr, {"light.stue": {**self.LIGHT, "attributes": {"brightness": 200}}}), "false")
+        # Slukket lys = 0 % lysstyrke.
+        self.assertEqual(render(expr, {"light.stue": self.LIGHT_OFF}), "true")
+
+    def test_light_temperature_condition_is_unknown_when_light_is_off(self):
+        expr = compile_condition_tree(self._leaf("light_temperature", "below", value=3000), self._ctx())
+        self.assertEqual(render(expr, {"light.stue": self.LIGHT}), "true")
+        self.assertEqual(render(expr, {"light.stue": self.LIGHT_OFF}), "unknown")
+
+    def test_dim_triggers_read_brightness_attribute(self):
+        [changed] = compile_trigger({"type": "device", "device_id": "dev_light", "capability_id": "dim", "comparator": "changed"}, self._ctx())
+        self.assertEqual(changed, {"platform": "state", "entity_id": "light.stue", "attribute": "brightness"})
+        [above] = compile_trigger(
+            {"type": "device", "device_id": "dev_light", "capability_id": "dim", "comparator": "above", "value": 0.5}, self._ctx()
+        )
+        self.assertEqual(above["platform"], "numeric_state")
+        self.assertEqual(above["above"], 0.5)
+        self.assertEqual(render(above["value_template"][3:-3], {"light.stue": self.LIGHT}), "0.1")
+
+    def test_light_temperature_trigger_yields_none_when_off(self):
+        [below] = compile_trigger(
+            {"type": "device", "device_id": "dev_light", "capability_id": "light_temperature", "comparator": "below", "value": 3000},
+            self._ctx(),
+        )
+        self.assertEqual(render(below["value_template"][3:-3], {"light.stue": self.LIGHT_OFF}), "None")
+        self.assertEqual(render(below["value_template"][3:-3], {"light.stue": self.LIGHT}), "2700.0")
+
+    def test_thermostat_setpoint_trigger_reads_attribute_not_state(self):
+        [above] = compile_trigger(
+            {"type": "device", "device_id": "dev_climate", "capability_id": "target_temperature", "comparator": "above", "value": 21},
+            self._ctx(),
+        )
+        self.assertIn("value_template", above)
+        self.assertEqual(render(above["value_template"][3:-3], {"climate.bad": self.CLIMATE}), "22.0")
+
+    def test_plain_sensor_trigger_still_uses_state(self):
+        [above] = compile_trigger(
+            {"type": "device", "device_id": "dev_temp", "capability_id": "measure_temperature", "comparator": "above", "value": 20},
+            _ctx(),
+        )
+        self.assertNotIn("value_template", above)

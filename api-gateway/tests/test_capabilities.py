@@ -394,6 +394,19 @@ class ThermostatRegulatorModeTests(unittest.TestCase):
         self.assertIn("regulator_level", ids_regulator)
         self.assertNotIn("regulator_level", ids_thermostat)
 
+    def test_sensor_level_is_read_only(self):
+        """4512758/59 (T7E): nivået er PI Heating Demand-sensoren - kan leses, ikke skrives."""
+        entities = self._entities()
+        entities[2] = {
+            **_entity("sensor.th_effektregulator_niva", "60", {"unit_of_measurement": "%"}),
+            "entity_category": "diagnostic", "translation_key": "regulator_percentage",
+        }
+        _, obj = build_capabilities(entities)
+        self.assertEqual(obj["regulator_level"]["value"], 60)
+        self.assertFalse(obj["regulator_level"]["setable"])
+        with self.assertRaises(CapabilityError):
+            resolve_capability_command(entities, "regulator_level", 50)
+
 
 class BatterySensorStatusTests(unittest.TestCase):
     """Namron-sensorer (4512762-65): batteri og sabotasje er `diagnostic` i ZHA, men skal
@@ -502,3 +515,29 @@ class MotionLastDetectionTests(unittest.TestCase):
 
         ids = {s["id"] for s in build_settings(self._entities())}
         self.assertNotIn("last_motion", ids)
+
+
+class ThermostatPresetTests(unittest.TestCase):
+    def _entities(self, state="Hjem"):
+        climate = _entity("climate.th", "heat", {"temperature": 21.0})
+        work_mode = {
+            **_entity("select.th_arbeidsmodus", state, {"options": ["Manuell", "Hjem", "Borte", "Natt", "Ferie"]}),
+            "entity_category": None, "translation_key": "work_mode",
+        }
+        return [climate, work_mode]
+
+    def test_exposes_work_mode_as_thermostat_preset(self):
+        ids, obj = build_capabilities(self._entities())
+        self.assertIn("thermostat_preset", ids)
+        self.assertEqual(obj["thermostat_preset"]["value"], "Hjem")
+        self.assertEqual(len(obj["thermostat_preset"]["options"]), 5)
+        self.assertTrue(obj["thermostat_preset"]["setable"])
+
+    def test_write_selects_option(self):
+        command = resolve_capability_command(self._entities(), "thermostat_preset", "Borte")
+        self.assertEqual(command["service"], "select_option")
+        self.assertEqual(command["service_data"]["option"], "Borte")
+
+    def test_rejects_unknown_option(self):
+        with self.assertRaises(CapabilityError):
+            resolve_capability_command(self._entities(), "thermostat_preset", "Sommer")

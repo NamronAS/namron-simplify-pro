@@ -190,7 +190,7 @@ av gatewayen fremfor håndskrevet av brukeren):
 | Action: mode-endring | Servicekall på mode-entiteten (samme som `set_mode_state` gjør internt i dag) |
 | Action: start/enable/disable automasjon | `automation.trigger` / `automation.turn_on` / `automation.turn_off` - **native HA-service, ingen egen logikk nødvendig** |
 | Action: delay | `delay:`-handling før neste steg |
-| Action: push notification | `notify.*`-servicekall (samme vei som eksisterende `call_service`) |
+| Action: push notification | HA-hendelsen `simplify_notification` -> gatewayen lagrer lokalt og sender via CloudConnector (se app/notifications.py) |
 
 Alt over treffer et natives HA-primitiv. Den eneste biten som **ikke** har et naturlig
 HA-ekvivalent er "Message center" (appens egen innboks - HA har ikke dette konseptet), og den er
@@ -325,7 +325,7 @@ om det ennå.)*
 | `device` | `device_id, capability_id, value, delay?, transition?` | Servicekall, samme oversettelse som `resolve_capability_command` (+ `transition` der HA-domenet støtter det) |
 | `mode` | `mode_id, delay?` | Servicekall på mode-entiteten |
 | `automation` | `automation_id, op: start\|enable\|disable, delay?` | `automation.trigger` / `automation.turn_on` / `automation.turn_off` (dekker også "Activate a scene" fra mockupen, se avklarte beslutninger) |
-| `push_notification` | `title, body, delay?` | `notify.*`-servicekall |
+| `push_notification` | `title, body, delay?` | `event: simplify_notification` med `title`/`body`/`automation_id`/`system_id`. Gatewayen lytter (`subscribe_events`), lagrer varselet (`GET /systems/{id}/notifications`) og kaller `CloudConnector.publish_event("push_notification")` - ekte push til telefon kommer i skyfasen. (`notify.notify` ble brukt før 2026-12-04, men finnes ikke i en standard HA og ga stille feil.) |
 | `delay` (implisitt) | `seconds\|minutes` | `delay:`-handling foran neste steg i sekvensen |
 
 `message_center` er bevisst utelatt fra v1 (se avklarte beslutninger) - ingen native
@@ -342,7 +342,7 @@ HA-ekvivalent, og droppes til den faktisk skal bygges fremfor å designes inn n�
    i `ha_client.py`). `ha_automation_id` bør navngis deterministisk fra Namron sin
    `automation_id` (f.eks. prefikset `namron_<id>`) slik at HA sin egen liste og Namron sin
    liste aldri kolliderer eller blandes sammen for brukere som også redigerer automasjoner i HA
-   direkte. `labels` settes samtidig til Namron-mappenavnet (se avklarte beslutninger).
+   direkte. Ingen `labels` i konfigen - se avklarte beslutninger.
 3. `enabled`-feltet mappes til `automation.turn_on`/`automation.turn_off` på den kompilerte
    HA-entiteten, i stedet for en ren DB-flagg som i dag.
 4. DELETE (som mangler helt i dag) fjerner både Namron-raden og den tilhørende HA-automasjonen
@@ -513,11 +513,11 @@ biten.
   legges til/fjernes fra et system) må etter denne endringen også slå opp alle automasjoner med
   en `any`-trigger og skrive om deres `entity_id`-liste i HA med det samme - en ny kobling fra
   device-laget inn i automasjons-laget, ikke bare noe automasjons-lagring alene løser.
-- **`automation_folders` speiles i HA sitt `labels`-felt.** Rent kosmetisk - når gatewayen
-  kompilerer en automasjon, setter den HA sin `labels` til Namron-mappenavnet, slik at en bruker
-  som åpner HA sin egen automasjons-UI kan kjenne igjen hvilken Namron-mappe automasjonen hører
-  til. `automation_folders` forblir for øvrig som i dag (ren Namron-metadata, ingen egen
-  HA-lagring utover dette).
+- **`automation_folders` speiles IKKE til HA.** Opprinnelig planlagt som `labels` i den
+  kompilerte konfigen, men HA avviser feltet (400 "Message malformed: not a valid option at
+  'labels'") - HA-labels hører til entitetsregisteret, ikke automasjonskonfigen. Siden HA er et
+  systemlag uten sluttbruker-UI (prinsipp 7) er speilingen droppet (2026-12-04);
+  `automation_folders` er ren Namron-metadata.
 
 Alt som gjensto er nå avklart. To rene implementasjonsdetaljer er verdt å nevne, men er ikke
 beslutninger som venter på et svar - de avklares når koden faktisk skrives:

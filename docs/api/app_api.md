@@ -54,11 +54,33 @@ Request body:
 - `password`
 
 Response:
-- `access_token`
+- `access_token` - short-lived JWT (`JWT_EXPIRE_MINUTES`, default 60)
 - `token_type`
-- `expires_in`
+- `expires_in` - seconds
+- `refresh_token` - long-lived, opaque. Store it securely (Keychain/Keystore) and use it with
+  `POST /auth/refresh` instead of asking the user to log in again
+- `refresh_expires_in` - seconds of *inactivity* before the refresh token expires
+  (`REFRESH_TOKEN_IDLE_DAYS`, default 30)
 
-The token is then sent as `Authorization: Bearer <token>` on all protected app requests.
+The access token is then sent as `Authorization: Bearer <token>` on all protected app requests.
+
+### `POST /auth/token/account`
+
+Password login for a profile picked on the login screen (`GET /accounts/profiles`), identified by
+account id instead of username. Body: `account_id`, `password`. Response: same shape as
+`/auth/token`. `401` on wrong password, `403` if the account is deactivated.
+
+### `POST /auth/refresh`
+
+Body: `refresh_token`. Returns a new `access_token` (same shape as `/auth/token`; the same
+`refresh_token` is returned). Each use pushes the refresh token's expiry forward, so the app stays
+signed in for as long as it is used and is signed out only after `REFRESH_TOKEN_IDLE_DAYS` without
+use, on manual logout, or when the account is deleted/deactivated (`401` - show the login screen).
+
+### `POST /auth/logout`
+
+Body: `refresh_token`. Revokes it (idempotent, always `200`). The access token is short-lived and
+simply expires.
 
 ### `POST /auth/token/pin`
 
@@ -133,7 +155,7 @@ The gateway serves the same API on two ports (`python -m app.serve`):
 
 | Port | Protocol | Use |
 |---|---|---|
-| `8000` | HTTP | Development, existing app builds, reverse proxy with TLS termination. Will be bound to localhost once the app uses HTTPS everywhere. |
+| `8000` | HTTP | Development, older app builds, reverse proxy with TLS termination. Bind to localhost with `GATEWAY_HTTP_HOST=127.0.0.1` once all app builds probe over HTTPS (not with the Mac compose: a docker-bridge port mapping only reaches the container's `0.0.0.0`). |
 | `8443` | HTTPS | Default for the app. Self-signed certificate, trusted via pinning. |
 
 - On first start the gateway generates an EC P-256 key and a self-signed certificate in
@@ -147,6 +169,10 @@ The gateway serves the same API on two ports (`python -m app.serve`):
 - Own certificate (internal CA, own domain): set `GATEWAY_TLS_CERT_FILE` + `GATEWAY_TLS_KEY_FILE`.
   TLS terminated in a reverse proxy: `GATEWAY_TLS_ENABLED=false`. Port: `GATEWAY_TLS_PORT`.
 - `GET /discovery` returns `tls_port` and `tls_spki_sha256`; the mDNS TXT record carries `tls`.
+- The app probes `GET /discovery` over HTTPS first (TXT `tls` port, or `8443` for a typed
+  address) **without** verifying the certificate - the answer is public anyway, and nothing
+  else is sent on that connection. It falls back to HTTP for gateways without TLS. Everything
+  after the probe uses pinned HTTPS.
 
 ### Setup code (`app/setup_claim.py`)
 
@@ -897,6 +923,28 @@ Patchable fields:
 Deletes an automation. `404` if it doesn't exist. Returns the remaining automations for the
 system (same shape as `GET /systems/{systemId}/automations`).
 
+### `GET /systems/{systemId}/notifications`
+
+Varsler sendt av automasjoner (`push_notification`-handlingen), nyeste først. Lagres lokalt i
+gatewayen (de 500 siste per system), så de finnes også uten internett. Grunnlaget for
+meldingssenteret. Query: `limit` (1–200, standard 50).
+
+```json
+[
+  {
+    "id": "ntf_ae5de5c672ee",
+    "title": "Døra er åpen",
+    "body": "Ytterdøra har stått åpen i 10 minutter",
+    "automation_id": "aut_372ba81b163c",
+    "automation_name": "Dør åpen",
+    "created_at": "2026-12-04T10:31:15.555540Z"
+  }
+]
+```
+
+Ekte push til telefonen (APNs/FCM) går via skyen og er ikke koblet på ennå - gatewayen kaller
+`CloudConnector.publish_event("push_notification", …)`, som er en stub i denne fasen.
+
 ### `GET /systems/{systemId}/automation-folders`
 
 Returns automation folders for the system.
@@ -1149,6 +1197,12 @@ backed by the quirk's `regulator_percentage` number entity). Its presence is the
 app to show a %-picker instead of the temperature picker; `target_temperature` stays in the
 list so the device is still classified as a thermostat. Writes snap to `step`. If the level
 entity is disabled in HA, `value` is `null` and `setable` is `false` (writes return `400`).
+
+**`thermostat_preset` (thermostat work mode).** The thermostat's own setpoint profile
+(Namron: `Manuell`, `Hjem`, `Borte`, `Natt`, `Ferie` - the quirk's `work_mode` select).
+`type: enum`, `options: [{id, title}]` with the device's own option ids; write one of the ids.
+The app shows it as a quick mode picker on the thermostat tile and device page, and hides it
+while `regulator_level` is present (setpoint profiles do nothing in power-regulator mode).
 
 ### `PUT /systems/{systemId}/devices/{deviceId}/capabilities/{capabilityId}`
 
@@ -1682,7 +1736,8 @@ The system-scoped app routes should be preferred for new app features because th
 
 - Weather is documented separately in [weather_api.md](weather_api.md).
 - The app should prefer the app-oriented endpoints above instead of calling HA directly.
-- All endpoints except `/health`, `/auth/token`, `/auth/token/pin`, `/accounts/setup-status`,
+- All endpoints except `/health`, `/auth/token`, `/auth/token/pin`, `/auth/token/account`,
+  `/auth/refresh`, `/auth/logout`, `/accounts/setup-status`,
   `/accounts/profiles`, and `/accounts/setup` require a valid JWT Bearer token - see "Accounts"
   above for why the last three are deliberately unauthenticated (self-gating/minimal, not open
   data).
@@ -1742,6 +1797,9 @@ Errors:
 
 ## Change log
 
+- 2026-12-04: Login now also returns a `refresh_token` (sliding expiry, default 30 days of
+  inactivity), with new `POST /auth/refresh` and `POST /auth/logout`, and
+  `POST /auth/token/account` for password login from the profile picker - see "Authentication".
 - 2026-12-02: Added repair and replace for Zigbee devices
   (`POST .../devices/{deviceId}/repair`, `POST .../devices/{deviceId}/replace`) and `purpose` on
   the pairing session - see "Repair and replace Zigbee devices". Pairing now always re-sends a
