@@ -66,6 +66,13 @@ class BuildInfoTests(unittest.TestCase):
         self.assertEqual(set(txt), {"v", "id", "st", "api", "md"})
         self.assertLess(sum(len(k) + len(v) + 2 for k, v in txt.items()), 200)
 
+    def test_txt_announces_tls_port_when_enabled(self):
+        info = discovery.build_info(
+            installation_id="inst_a", owner_exists=True, sw_version="0.1.0", serial=None, tls_port=8443,
+            tls_spki_sha256="abc",
+        )
+        self.assertEqual(discovery.txt_properties(info)["tls"], "8443")
+
 
 class AdvertiserTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -166,7 +173,12 @@ class DiscoveryRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(before.installation_id.startswith("inst_"))
 
         await main.setup_owner_account(
-            accounts.OwnerSetupRequest(username="eier", password="hemmelig-passord-1", display_name="Eier")
+            accounts.OwnerSetupRequest(
+                username="eier",
+                password="hemmelig-passord-1",
+                display_name="Eier",
+                claim_token=main.claim_manager.ensure_code(),
+            )
         )
         after = await main.get_discovery_info()
         self.assertEqual(after.state, "ready")

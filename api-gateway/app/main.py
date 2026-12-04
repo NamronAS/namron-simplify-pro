@@ -73,7 +73,7 @@ from app.capabilities import CapabilityError, resolve_capability_command
 from app.device_settings import SettingError, resolve_setting_command
 from app.cloud_connector import cloud_connector
 from app.state_store import state_store
-from app import device_replacement, discovery, energy_history, insights, switch_bindings
+from app import device_replacement, discovery, energy_history, insights, local_tls, setup_claim, switch_bindings
 from app.device_replacement import ReplacementError
 from app.switch_bindings import BindingError
 from app.zigbee_pairing import (
@@ -97,11 +97,41 @@ def _discovery_info() -> discovery.DiscoveryInfo:
         sw_version=GATEWAY_VERSION,
         serial=_HARDWARE_SERIAL,
         port=int(os.environ.get("GATEWAY_PORT", discovery.DEFAULT_PORT)),
+        tls_port=local_tls.tls_port() if _TLS else None,
+        tls_spki_sha256=_TLS.spki_sha256 if _TLS else None,
     )
 
 
 _HARDWARE_SERIAL = discovery.read_hardware_serial()
 discovery_advertiser = discovery.DiscoveryAdvertiser(_discovery_info)
+
+# Lokal HTTPS - settes av `init_tls()` fra app/serve.py før serverne starter. `None` når
+# gatewayen kjøres uten TLS (`uvicorn app.main:app --reload`, tester, TLS i reverse proxy).
+_TLS: local_tls.TlsMaterial | None = None
+claim_manager = setup_claim.ClaimManager()
+
+
+def init_tls() -> local_tls.TlsMaterial:
+    global _TLS
+    code = discovery.short_code(_HARDWARE_SERIAL, state_store.get_or_create_installation_id()).lower()
+    _TLS = local_tls.ensure_tls_material(common_name=f"simplify-pro-{code}.local")
+    return _TLS
+
+
+def _announce_claim_if_unclaimed() -> None:
+    """Ingen eier ennå: lag claim-kode og vis den (konsoll / `docker logs`) - se setup_claim.py."""
+    if not setup_claim.claim_required() or accounts.has_owner_account(_list_systems()[0].id):
+        return
+    code = claim_manager.ensure_code()
+    addresses = discovery.local_ipv4_addresses() if discovery.discovery_enabled() else []
+    host = f"{addresses[0]}:{local_tls.tls_port()}" if addresses and _TLS else None
+    uri = setup_claim.claim_uri(
+        installation_id=state_store.get_or_create_installation_id(),
+        code=code,
+        spki_sha256=_TLS.spki_sha256 if _TLS else None,
+        host=host,
+    )
+    setup_claim.log_banner(code=code, uri=uri)
 
 
 @asynccontextmanager
@@ -110,6 +140,7 @@ async def _lifespan(_app: FastAPI):
         await discovery_advertiser.start()
     else:
         logger.info("discovery disabled (DISCOVERY_ENABLED=false)")
+    _announce_claim_if_unclaimed()
     try:
         yield
     finally:
@@ -1542,6 +1573,9 @@ async def get_me(user: CurrentUser) -> UserProfile:
 
 class AccountSetupStatus(BaseModel):
     owner_exists: bool
+    # `true` = `POST /accounts/setup` krever `claim_token` (oppsettkoden fra konsollen /
+    # `docker logs` / QR). Appen viser da kodefeltet i oppsettskjemaet.
+    claim_required: bool = True
 
 
 @app.get(
@@ -1554,7 +1588,10 @@ async def get_account_setup_status() -> AccountSetupStatus:
     """Uautentisert - appen bruker denne til å avgjøre om førstegangsoppsettet (eierkonto uten
     cloud) skal vises, eller om den vanlige innloggingen skal vises."""
     default_system = _list_systems()[0]
-    return AccountSetupStatus(owner_exists=accounts.has_owner_account(default_system.id))
+    return AccountSetupStatus(
+        owner_exists=accounts.has_owner_account(default_system.id),
+        claim_required=setup_claim.claim_required(),
+    )
 
 
 @app.get(
@@ -1583,12 +1620,19 @@ async def setup_owner_account(body: accounts.OwnerSetupRequest) -> accounts.Acco
     med 409 hvis systemet allerede har en eierkonto. Dette er "fortsett uten konto"-flyten -
     appen kan settes opp fullt ut uten at noen cloud-konto noensinne er involvert."""
     default_system = _list_systems()[0]
+    # Eier finnes allerede -> la create_owner_account gi 409 uten å bruke opp kodeforsøk.
+    if not accounts.has_owner_account(default_system.id):
+        try:
+            claim_manager.verify(body.claim_token)
+        except setup_claim.ClaimError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
     created = await accounts.create_owner_account(
         system_id=default_system.id,
         username=body.username,
         password=body.password,
         display_name=body.display_name,
     )
+    claim_manager.consume()
     # `st=new` -> `st=ready` i mDNS-annonsen med en gang, ikke først ved neste intervall -
     # ellers kan en annen telefon på nettet fortsatt få «Sett opp» i opptil ett minutt.
     await discovery_advertiser.refresh()

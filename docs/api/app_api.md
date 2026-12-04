@@ -119,13 +119,63 @@ Platform notes: iOS needs `NSLocalNetworkUsageDescription` and `NSBonjourService
 "connect to system" screen (it triggers the Local Network permission prompt). On denial, fall back
 to QR or manual IP. Android: `NsdManager` (or a multicast library holding a `MulticastLock`).
 
-**Discovery is not trust.** Anything on the LAN can advertise `_simplify._tcp`. During first-time
-setup (`st=new`), claiming the gateway must require proof of physical access (QR with a short-lived
-setup token, or a button on the hub) - not yet implemented. Until then, `POST /accounts/setup` is
-first-come-first-served for anyone on the LAN.
+**Discovery is not trust.** Anything on the LAN can advertise `_simplify._tcp`. Trust comes from
+the setup code / claim QR below, not from mDNS or `GET /discovery`.
 
 Disabled with `DISCOVERY_ENABLED=false` (set in `docker-compose.mac.yml`; the Pi compose uses
 `network_mode: host`, which mDNS needs). `GATEWAY_SERIAL` overrides the hardware serial.
+
+## Local HTTPS and setup code
+
+### Local HTTPS (`app/local_tls.py`)
+
+The gateway serves the same API on two ports (`python -m app.serve`):
+
+| Port | Protocol | Use |
+|---|---|---|
+| `8000` | HTTP | Development, existing app builds, reverse proxy with TLS termination. Will be bound to localhost once the app uses HTTPS everywhere. |
+| `8443` | HTTPS | Default for the app. Self-signed certificate, trusted via pinning. |
+
+- On first start the gateway generates an EC P-256 key and a self-signed certificate in
+  `<data>/tls/` (key file mode `0600`, never logged, never leaves the gateway).
+- **Pin the public key, not the certificate:** `tls_spki_sha256` is the base64url (no padding)
+  SHA-256 of the certificate's SubjectPublicKeyInfo. The certificate can be renewed with the same
+  key without breaking the pin. Pinned clients skip hostname/IP verification - the gateway's
+  address can change (DHCP) without that being a trust problem.
+- The fingerprint the app pins must come from the claim QR/code (proof of physical access), not
+  from `GET /discovery` or mDNS - those are unauthenticated.
+- Own certificate (internal CA, own domain): set `GATEWAY_TLS_CERT_FILE` + `GATEWAY_TLS_KEY_FILE`.
+  TLS terminated in a reverse proxy: `GATEWAY_TLS_ENABLED=false`. Port: `GATEWAY_TLS_PORT`.
+- `GET /discovery` returns `tls_port` and `tls_spki_sha256`; the mDNS TXT record carries `tls`.
+
+### Setup code (`app/setup_claim.py`)
+
+`POST /accounts/setup` requires `claim_token` while no owner exists. Without it, anyone on the
+LAN could become owner of a new gateway.
+
+- Shown only where someone has physical/administrative access: the console and `docker logs`
+  (later also BLE for DIY without a screen, and a printed label for delivered gateways, via
+  `GATEWAY_CLAIM_TOKEN`).
+- Format `XXXX-XXXX` (Crockford base32, 40 bits). Case, spaces and dashes are ignored; `O`/`I`/`L`
+  are read as `0`/`1`/`1`.
+- Also shown as a QR code containing:
+
+  ```
+  simplify://claim?v=1&id=<installation_id>&t=<code>&fp=<tls_spki_sha256>&h=<ip>:8443
+  ```
+
+  One scan gives the app both the right to create the owner and the fingerprint to pin.
+- Valid until the owner account exists or the gateway restarts (then a new code is shown).
+- 10 wrong codes lock setup for 5 minutes (`429`), shared across all clients.
+- `GET /accounts/setup-status` returns `claim_required`; the app shows the code field when `true`.
+  `GATEWAY_CLAIM_REQUIRED=false` disables the check (development only).
+- The code is a secret: the `setup_claim` logger must never be forwarded to cloud telemetry.
+
+| Response | Meaning |
+|---|---|
+| `403` | Missing or wrong code |
+| `429` | Locked after repeated wrong codes |
+| `409` | Owner already exists (checked first, does not use up attempts) |
 
 ## Accounts
 

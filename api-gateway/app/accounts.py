@@ -88,6 +88,9 @@ class OwnerSetupRequest(BaseModel):
     username: str
     password: str = Field(min_length=8)
     display_name: str | None = None
+    # Oppsettkoden fra konsollen / `docker logs` / claim-QR (`t=`). Påkrevd når
+    # `GET /accounts/setup-status` sier `claim_required` - se app/setup_claim.py.
+    claim_token: str | None = None
 
 
 class MemberCreateRequest(BaseModel):

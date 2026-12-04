@@ -69,6 +69,10 @@ class DiscoveryInfo(BaseModel):
     api_version: str = APP_API_VERSION
     state: Literal["new", "ready"]
     port: int
+    # Lokal HTTPS (local_tls.py). `tls_spki_sha256` er bekvemmelighet, ikke tillit: alt på nettet
+    # kan svare her. Appen skal pinne fingeravtrykket fra claim-QR/-koden, ikke herfra.
+    tls_port: int | None = None
+    tls_spki_sha256: str | None = None
 
 
 def read_hardware_serial() -> str | None:
@@ -111,6 +115,8 @@ def build_info(
     sw_version: str,
     serial: str | None,
     port: int = DEFAULT_PORT,
+    tls_port: int | None = None,
+    tls_spki_sha256: str | None = None,
 ) -> DiscoveryInfo:
     return DiscoveryInfo(
         installation_id=installation_id,
@@ -118,18 +124,23 @@ def build_info(
         sw_version=sw_version,
         state="ready" if owner_exists else "new",
         port=port,
+        tls_port=tls_port,
+        tls_spki_sha256=tls_spki_sha256,
     )
 
 
 def txt_properties(info: DiscoveryInfo) -> dict[str, str]:
     """Korte nøkler: TXT-records bør holdes godt under 400 byte totalt (RFC 6763 §6.2)."""
-    return {
+    txt = {
         "v": str(info.v),
         "id": info.installation_id,
         "st": info.state,
         "api": info.api_version,
         "md": info.model,
     }
+    if info.tls_port:
+        txt["tls"] = str(info.tls_port)
+    return txt
 
 
 def local_ipv4_addresses() -> list[str]:

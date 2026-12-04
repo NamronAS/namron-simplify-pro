@@ -11,3 +11,8 @@ python-multipart==0.0.12
 websockets==13.1
 # Lokal oppdaging: annonserer gatewayen som _simplify._tcp (mDNS/DNS-SD), se app/discovery.py
 zeroconf==0.148.0
+# Lokal HTTPS: nøkkel og selvsignert sertifikat (app/local_tls.py). Var allerede med transitivt via
+# python-jose[cryptography], men brukes nå direkte og pinnes derfor eksplisitt.
+cryptography==50.0.0
+# Claim-QR i konsollen / `docker logs` (app/setup_claim.py). Ren Python, ingen avhengigheter.
+segno==1.6.6

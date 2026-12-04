@@ -41,7 +41,12 @@ class AccountsRouteTests(unittest.IsolatedAsyncioTestCase):
 
     async def _make_owner(self, username: str = "pal", password: str = "riktig-hest-batteri", display_name=None):
         return await main.setup_owner_account(
-            accounts.OwnerSetupRequest(username=username, password=password, display_name=display_name)
+            accounts.OwnerSetupRequest(
+                username=username,
+                password=password,
+                display_name=display_name,
+                claim_token=main.claim_manager.ensure_code(),
+            )
         )
 
     async def _make_member(self, owner, display_name="Barn", pin="1234", role="guest", permissions=None):
