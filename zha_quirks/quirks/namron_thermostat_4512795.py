@@ -92,6 +92,13 @@ PIN_CURRENT_ID: Final = 0xFE50
 PIN_NEW_ID: Final = 0xFE51
 PIN_APPLY_ID: Final = 0xFE52
 TIME_SYNC_TRIGGER_ID: Final = 0xFE53
+
+# Styremodus (0x8041), effektnivå (0x801D) og arbeidsmodus (0x001C) endret på selve
+# termostaten blir ikke rapportert (verifisert på 4512795, 2026-12-03: HA viste Termostat
+# mens enheten sto i Effektregulator). Rapportering bes om via reporting_config, men
+# rapporteringstabellen er full - enheten svarer INSUFFICIENT_SPACE for alle tre. Derfor
+# leses de jevnlig (én forespørsel), slik at appen følger med innen dette intervallet.
+REGULATION_POLL_INTERVAL: Final = 60  # sekunder
 # Settpunkt for aktiv arbeidsmodus, i 0,01 °C (det ZHA sitt klimakort forventer)
 VIRTUAL_HEAT_SETPOINT_ID: Final = 0xFE12
 
@@ -457,7 +464,11 @@ class NamronThermostatCluster(CustomCluster, Thermostat):
         super().__init__(*args, **kwargs)
         self._last_time_sync: float | None = None
         self._time_sync_handle: asyncio.TimerHandle | None = None
+        self._regulation_poll_handle: asyncio.TimerHandle | None = None
         self._pending_pin: int | None = None
+        # Start pollingen med en gang (ZHA lager clusteret inne i event-loopen). Uten loop
+        # (tester) gjør dette ingenting, og pollingen startes ved første oppdatering i stedet.
+        self._schedule_regulation_poll()
 
     # --- Hjelpere -----------------------------------------------------------------
 
@@ -520,6 +531,10 @@ class NamronThermostatCluster(CustomCluster, Thermostat):
                 value = RunningState.Idle
 
         super()._update_attribute(attrid, value)
+
+        # Reserve hvis clusteret ble laget utenfor event-loopen: start ved første oppdatering.
+        if self._regulation_poll_handle is None and self._is_active_cluster():
+            self._schedule_regulation_poll()
 
         if value is None:
             return
@@ -841,6 +856,55 @@ class NamronThermostatCluster(CustomCluster, Thermostat):
         self._time_sync_handle = None
         if self.get(self.AttributeDefs.auto_time.id):
             self.create_catching_task(self.sync_time())
+
+    # --- Jevnlig lesing av styremodus/effektnivå --------------------------------------
+
+    def _schedule_regulation_poll(self) -> None:
+        if self._regulation_poll_handle is not None:
+            self._regulation_poll_handle.cancel()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:  # ingen loop (f.eks. ved import i tester) - startes senere
+            return
+        self._regulation_poll_handle = loop.call_later(
+            REGULATION_POLL_INTERVAL, self._regulation_poll_tick
+        )
+
+    def _is_active_cluster(self) -> bool:
+        """Er dette clusteret det enheten faktisk bruker nå?
+
+        Etter reconfigure/ny paring lager ZHA nye device-/cluster-objekter. Gamle instanser
+        skal da slutte å polle, ellers leses enheten flere ganger per intervall.
+        """
+        try:
+            device = self.endpoint.device
+            return (
+                device.application.devices.get(device.ieee) is device
+                and self.endpoint.in_clusters.get(self.cluster_id) is self
+            )
+        except AttributeError:
+            return False
+
+    def _regulation_poll_tick(self) -> None:
+        self._regulation_poll_handle = None
+        if not self._is_active_cluster():
+            return  # enheten er fjernet eller erstattet - ikke start igjen
+        self.create_catching_task(self.poll_regulation())
+
+    async def poll_regulation(self) -> None:
+        """Les styremodus, effektnivå og arbeidsmodus (én forespørsel), og planlegg neste."""
+        A = self.AttributeDefs
+        try:
+            await self.read_attributes(
+                [A.control_mode.name, A.regulator_percentage.name, A.work_mode.name],
+                allow_cache=False,
+            )
+        except Exception:  # noqa: BLE001 - enheten kan være utilgjengelig en stund
+            _LOGGER.debug(
+                "[%s] Kunne ikke lese styremodus", self.endpoint.device.ieee, exc_info=True
+            )
+        finally:
+            self._schedule_regulation_poll()
 
     # --- Rapportering / konfigurasjon --------------------------------------------
 
@@ -1263,6 +1327,10 @@ for _state, _state_name, _disabled in (
         NamronControlMode,
         _TH_ID,
         entity_type=EntityType.CONFIG,
+        # Be enheten melde fra ved bytte - se REGULATION_POLL_INTERVAL for reserveløsningen.
+        reporting_config=ReportingConfig(
+            min_interval=0, max_interval=3600, reportable_change=1
+        ),
         translation_key="namron_control_mode",
         fallback_name="Styremodus",
     )
@@ -1284,6 +1352,9 @@ for _state, _state_name, _disabled in (
         max_value=100,
         step=10,
         unit=PERCENTAGE,
+        reporting_config=ReportingConfig(
+            min_interval=0, max_interval=3600, reportable_change=1
+        ),
         # Aktiv som standard: appen viser dette som %-velger i effektregulator-modus.
         translation_key="regulator_percentage",
         fallback_name="Effektregulator: nivå",

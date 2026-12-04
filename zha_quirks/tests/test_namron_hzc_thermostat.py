@@ -19,8 +19,8 @@ from zigpy.zcl.clusters.smartenergy import Metering
 
 from zha.quirks import DEVICE_REGISTRY
 
-QUIRK_PATH = Path(__file__).resolve().parents[1] / "quirks" / "namron_edge_thermostat_451278x.py"
-_spec = importlib.util.spec_from_file_location("namron_edge_thermostat_451278x", QUIRK_PATH)
+QUIRK_PATH = Path(__file__).resolve().parents[1] / "quirks" / "namron_hzc_thermostat.py"
+_spec = importlib.util.spec_from_file_location("namron_hzc_thermostat", QUIRK_PATH)
 quirk = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(quirk)
 
@@ -354,5 +354,149 @@ def test_no_standard_switches_or_numbers():
     from zhaquirks.builder import EntityType
 
     for meta in quirk.namron_edge_thermostat.entity_metadata:
+        if meta.entity_platform.value in ("switch", "number", "select", "button"):
+            assert meta.entity_type != EntityType.STANDARD, meta.translation_key
+
+
+# ======================================================================================
+# T7E-ZG / T5-ZG (Zigbee termostat 16A, 4512758/59)
+# ======================================================================================
+
+from zigpy.zcl.clusters.hvac import RunningState  # noqa: E402
+
+
+def _t7e_device(model: str = "4512758", manufacturer: str = "HZC"):
+    """Signatur fra HZC sitt protokolldokument (cluster.md)."""
+    app = mock.MagicMock()
+    app.get_sequence = mock.MagicMock(return_value=1)
+    dev = zigpy.device.Device(app, t.EUI64.convert("aa:bb:cc:dd:ee:ff:00:41"), 0x1271)
+    dev.manufacturer = manufacturer
+    dev.model = model
+    ep = dev.add_endpoint(1)
+    ep.profile_id = 0x0104
+    ep.device_type = 0x0301
+    for cluster in (Basic, Identify, OnOff, Thermostat, UserInterface, ElectricalMeasurement, Metering):
+        ep.add_input_cluster(cluster.cluster_id)
+    ep.add_output_cluster(Time.cluster_id)
+    ep.add_output_cluster(Ota.cluster_id)
+    ep.status = zigpy.endpoint.Status.ZDO_INIT
+    dev.status = zigpy.device.Status.ENDPOINTS_INIT
+    return dev
+
+
+@pytest.fixture
+def t7e():
+    return DEVICE_REGISTRY.resolve(_t7e_device())
+
+
+@pytest.mark.parametrize("model", quirk.T7E_MODELS)
+@pytest.mark.parametrize("manufacturer", quirk.T7E_MANUFACTURERS)
+def test_t7e_quirk_applies(model, manufacturer):
+    dev = DEVICE_REGISTRY.resolve(_t7e_device(model, manufacturer))
+    assert isinstance(dev.endpoints[1].thermostat, quirk.T7EThermostatCluster)
+    assert isinstance(dev.endpoints[1].on_off, quirk.EdgeOnOffCluster)
+
+
+def test_edge_is_not_t7e():
+    dev = DEVICE_REGISTRY.resolve(_make_device())
+    assert not isinstance(dev.endpoints[1].thermostat, quirk.T7EThermostatCluster)
+
+
+def test_t7e_lacks_edge_only_attributes(t7e):
+    th = _th(t7e)
+    for attr_id in (0x800A, 0x800B, 0x801D, 0x8022, 0x8025, 0x8029):
+        assert attr_id not in th.attributes
+    assert th.find_attribute("backlight_switch").id == 0x8009
+    with pytest.raises(KeyError):
+        th.find_attribute("time_sync_trigger")
+
+
+def test_t7e_on_off_drives_system_mode(t7e):
+    th = _th(t7e)
+    t7e.endpoints[1].on_off._update_attribute(OnOff.AttributeDefs.on_off.id, t.Bool.true)
+    assert th.get("system_mode") == SystemMode.Heat
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [(0x04, RunningState.Heat_State_On), (0x10, RunningState.Idle), (0x00, RunningState.Idle)],
+)
+def test_t7e_running_mode_drives_running_state(t7e, raw, expected):
+    th = _th(t7e)
+    _from_device(th, 0x001E, raw)
+    assert th.get("running_state") == expected
+
+
+def test_t7e_running_state_reporting_goes_to_running_mode(t7e):
+    th = _th(t7e)
+    running_state = th.find_attribute("running_state")
+    running_mode = th.find_attribute("running_mode")
+    cfg = mock.sentinel.cfg
+    with mock.patch(
+        "zigpy.zcl.Cluster.configure_reporting_multiple", mock.AsyncMock(return_value={})
+    ) as parent:
+        res = asyncio.run(th.configure_reporting_multiple({running_state: cfg}))
+    assert parent.await_args.args[-1] == {running_mode: cfg}
+    assert res[running_state] == foundation.Status.SUCCESS
+
+
+def test_t7e_regulator_uses_last_minutes(t7e):
+    th = _th(t7e)
+    _from_device(th, 0x8007, 12)
+    _from_device(th, 0x8004, quirk.T7ESensorMode.Gulv)
+    # Til termostat: minutter nullstilles, men huskes
+    with mock.patch.object(th, "request", _ok_request()) as request:
+        asyncio.run(th.write_attributes({"control_mode": quirk.EdgeControlMode.Termostat}))
+    assert sorted(_written(request)) == [(0x8004, 1), (0x8007, 0)]
+    # Til regulator: P og de huskede minuttene
+    with mock.patch.object(th, "request", _ok_request()) as request:
+        asyncio.run(th.write_attributes({"control_mode": quirk.EdgeControlMode.Effektregulator}))
+    assert sorted(_written(request)) == [(0x8004, 6), (0x8007, 12)]
+
+
+def test_t7e_regulator_defaults_to_30_minutes(t7e):
+    th = _th(t7e)
+    with mock.patch.object(th, "request", _ok_request()) as request:
+        asyncio.run(th.write_attributes({"control_mode": quirk.EdgeControlMode.Effektregulator}))
+    assert (0x8007, 30) in _written(request)
+
+
+def test_t7e_device_time_request_is_ignored(t7e):
+    th = _th(t7e)
+    with mock.patch.object(th, "create_catching_task") as task:
+        _from_device(th, 0x8022, t.Bool.true)  # ukjent attributt på T7E
+    task.assert_not_called()
+
+
+def test_t7e_entities():
+    builder = quirk.namron_t7e_thermostat
+    keys = {m.translation_key for m in builder.entity_metadata}
+    assert {
+        "namron_control_mode",
+        "eco_mode",
+        "frost_protection",
+        "window_open",
+        "fault",
+        "sensor_mode",
+        "child_lock",
+        "regulator_minutes",
+        "idle_backlight",
+        "backlight_switch",
+    } <= keys
+    # Ikke på T7E
+    assert not keys & {"auto_time", "sync_time", "max_heat_temp", "screen_on_time"}
+    # Skrivbart nivå finnes ikke - nivået er ZHA sin PI Heating Demand-sensor
+    assert "regulator_percentage" not in keys
+    changed = {
+        m.filter.unique_id_suffix: m.new_translation_key
+        for m in builder.changed_entity_metadata
+    }
+    assert changed["pi_heating_demand"] == "regulator_percentage"
+
+
+def test_t7e_no_standard_switches_or_numbers():
+    from zhaquirks.builder import EntityType
+
+    for meta in quirk.namron_t7e_thermostat.entity_metadata:
         if meta.entity_platform.value in ("switch", "number", "select", "button"):
             assert meta.entity_type != EntityType.STANDARD, meta.translation_key

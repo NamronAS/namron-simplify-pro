@@ -560,3 +560,87 @@ def test_min_setpoint_limit_has_namron_range():
         for r in replaced
     )
     assert quirk.MIN_SETPOINT_LIMIT_RANGE == (5, 40)
+
+
+def test_device_report_starts_regulation_poll_without_loop_is_safe(device):
+    # Utenfor en event-loop (f.eks. ved oppstart fra cache) skal ingenting krasje.
+    th = _thermostat(device)
+    with th._quirk_attribute_update(0x0000, None):
+        th._update_attribute(0x0000, 2100)
+    assert th._regulation_poll_handle is None
+
+
+def test_device_report_schedules_regulation_poll(device):
+    device.application.devices = {device.ieee: device}
+    th = _thermostat(device)
+
+    async def run():
+        with th._quirk_attribute_update(0x0000, None):
+            th._update_attribute(0x0000, 2100)
+        handle = th._regulation_poll_handle
+        assert handle is not None
+        delay = handle.when() - asyncio.get_running_loop().time()
+        handle.cancel()
+        return delay
+
+    delay = asyncio.run(run())
+    assert 0 < delay <= quirk.REGULATION_POLL_INTERVAL
+
+
+def test_regulation_poll_reads_mode_and_level_then_reschedules(device):
+    th = _thermostat(device)
+
+    async def run():
+        with mock.patch.object(
+            th, "read_attributes", mock.AsyncMock(return_value=({}, {}))
+        ) as read:
+            await th.poll_regulation()
+        handle = th._regulation_poll_handle
+        assert handle is not None
+        handle.cancel()
+        return read
+
+    read = asyncio.run(run())
+    assert read.await_args.args[0] == ["control_mode", "regulator_percentage", "work_mode"]
+    assert read.await_args.kwargs["allow_cache"] is False
+
+
+def test_regulation_poll_survives_read_failure(device):
+    th = _thermostat(device)
+
+    async def run():
+        with mock.patch.object(
+            th, "read_attributes", mock.AsyncMock(side_effect=TimeoutError)
+        ):
+            await th.poll_regulation()
+        handle = th._regulation_poll_handle
+        assert handle is not None  # prøver igjen neste runde
+        handle.cancel()
+
+    asyncio.run(run())
+
+
+def test_control_mode_and_level_request_reporting():
+    meta = {
+        getattr(m, "translation_key", None): m
+        for m in quirk.namron_thermostat.entity_metadata
+    }
+    for key in ("namron_control_mode", "regulator_percentage"):
+        assert meta[key].reporting_config is not None, key
+
+
+def test_replaced_cluster_stops_polling(device):
+    # Etter reconfigure er enheten et nytt objekt - den gamle instansen skal ikke polle.
+    device.application.devices = {}
+    th = _thermostat(device)
+
+    async def run():
+        with th._quirk_attribute_update(0x0000, None):
+            th._update_attribute(0x0000, 2100)
+        assert th._regulation_poll_handle is None
+        with mock.patch.object(th, "poll_regulation", mock.AsyncMock()) as poll:
+            th._regulation_poll_tick()
+            await asyncio.sleep(0)
+        return poll
+
+    assert asyncio.run(run()).await_count == 0

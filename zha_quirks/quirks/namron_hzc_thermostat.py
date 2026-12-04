@@ -1,18 +1,21 @@
-"""Namron Edge termostat (Zigbee), 4512783/4512784 og 4566702/4566703.
+"""Namron HZC-termostater: Edge og Zigbee termostat 16A.
 
-HZC-firmware T11-ZG, samme leverandør og samme attributtrom (0x80xx) som Simplify
-Termostat 16A (T500, `namron_thermostat_4512795.py`). Modell-ID er varenummeret eller
-«T11_ZG», produsent «Namron AS», «Namron», «HZC» eller «Shyugj».
+| Produkt | Varenr. | Firmware | Homey-driver |
+|---|---|---|---|
+| Edge termostat | 4512783/84, 4566702/03 | T11-ZG | `drivers/451278x` |
+| Zigbee termostat 16A | 4512758/59 | T7E-ZG / T5-ZG | `drivers/451275_X` |
 
-Kilde: Homey-driveren `drivers/451278x` (Namron_Homey), som er Namron sin offisielle driver.
-Ingen interview eller leverandørdokument, og ingen testenhet (2026-12-04).
+Samme leverandør (HZC) og samme attributtrom (0x80xx) som Simplify Termostat 16A (T500,
+`namron_thermostat_4512795.py`). Kilde er Homey-driverne (Namron sin offisielle driver),
+for T7E også HZC sitt protokolldokument `drivers/451275_X/cluster.md`. Ingen testenhet
+(2026-12-04). Forskjellene på T7E står nederst.
 
 Quirken oversetter tre ting ZHA ellers ville tolket feil:
 
 1. Av/på går via On/Off-clusteret (0x0006), ikke via System Mode, som på T500. Quirken
    eksponerer en virtuell `system_mode` (Av/Varme) som speiler og styrer On/Off, så
    klimakortet får riktig av/på. Enhetens egen System Mode (varme/kjøling) røres ikke.
-2. Effektregulator: Edge har ingen egen styremodus-attributt. Regulatormodus er
+2. Effektregulator: termostatene har ingen egen styremodus-attributt. Regulatormodus er
    sensormodus P (0x8004 = 6). Quirken lager en virtuell `control_mode`
    (Termostat/Effektregulator) med samme translation_key som T500, så API Gateway viser
    %-velgeren (`regulator_level`) uten endringer.
@@ -34,6 +37,19 @@ TODO (verifiser på enhet):
 - At 0x80xx skal sendes uten produsentkode (Homey bruker ingen; verifisert slik på T500).
 - At bytte til/fra effektregulator rapporteres (Homey ber om rapportering på 0x8004).
 - 0x8007 (`regulator`): Homey skriver 6/0 sammen med sensormodus. Betydningen er ukjent.
+
+T7E-ZG (4512758/59) - forskjeller fra Edge:
+- Effektregulator-nivå leses fra PI Heating Demand (0x0008) og er SKRIVEBESKYTTET. Skriving
+  godtas av enheten, men har ingen effekt (fw 1.08, åpen sak hos HZC:
+  `drivers/451275_X/HZC_regulator_percentage_report.md`). Appen viser nivået, men kan ikke
+  endre det. Det settes på termostaten.
+- 0x8007 er «varmeminutter» for regulatoren (1-30, 0 = av). Til Effektregulator skrives
+  sensormodus P og siste kjente minutter (ellers 30), til Termostat 0 (som Homey).
+- Varmer/hviler: enheten har ikke Running State (0x0029), men Running Mode (0x001E) er
+  0x04 når den varmer og 0x10 når den hviler. Oversettes til Running State.
+- Ikke støttet: tidssynk, effektnivå 0x801D, maks varmetemp, skjerm på-tid.
+  Bakgrunnslys i hvile (0x8005, 10-100 %) og bakgrunnslys av/på (0x8009) finnes.
+- Følermodus har i tillegg FP (5).
 """
 
 from __future__ import annotations
@@ -51,6 +67,7 @@ from zigpy.zcl.clusters.general import LevelControl, OnOff
 from zigpy.zcl.clusters.hvac import (
     ControlSequenceOfOperation,
     ProgrammingOperationMode,
+    RunningState,
     SystemMode,
     Thermostat,
     UserInterface,
@@ -60,6 +77,7 @@ from zigpy.zcl.foundation import ZCLAttributeDef, ZCLCommandDef
 
 from zhaquirks.builder import (
     PERCENTAGE,
+    UnitOfTime,
     BinarySensorDeviceClass,
     QuirkBuilder,
     ReportingConfig,
@@ -90,7 +108,7 @@ VIRTUAL_IDS: Final = frozenset(
 SENSOR_MODE_ID: Final = 0x8004
 REGULATOR_ID: Final = 0x8007
 PROGRAM_OPER_MODE_ID: Final = Thermostat.AttributeDefs.programing_oper_mode.id
-# Verdier Homey skriver til 0x8007 sammen med sensormodus
+# Verdier Homey skriver til 0x8007 sammen med sensormodus (Edge)
 REGULATOR_ON: Final = 6
 REGULATOR_OFF: Final = 0
 
@@ -204,6 +222,9 @@ class EdgeThermostatCluster(CustomCluster, Thermostat):
         eco_mode: Final = _virtual(VIRTUAL_ECO_ID, t.Bool)
         time_sync_trigger: Final = _virtual(TIME_SYNC_TRIGGER_ID, t.uint8_t)
 
+    # Reell attributt-ID -> attributt enheten faktisk rapporterer (se T7E)
+    _REPORTING_REMAP: dict[int, int] = {}
+
     class ServerCommandDefs(Thermostat.ServerCommandDefs):
         set_eco: Final = ZCLCommandDef(
             id=0x08,
@@ -229,6 +250,17 @@ class EdgeThermostatCluster(CustomCluster, Thermostat):
         except KeyError:
             return None
         return attr_id if attr_id in VIRTUAL_IDS else None
+
+    def _attr_id(self, name: str) -> int | None:
+        """ID for en attributt som ikke alle modellene har (None hvis fjernet)."""
+        attr_def = getattr(self.AttributeDefs, name, None)
+        return None if attr_def is None else attr_def.id
+
+    def _regulator_on_value(self) -> int:
+        return REGULATOR_ON
+
+    def _regulator_off_value(self) -> int:
+        return REGULATOR_OFF
 
     def _set_local(self, attr_id: int, value: Any) -> None:
         """Oppdater en virtuell attributt i cachen (gir AttributeUpdatedEvent)."""
@@ -258,9 +290,9 @@ class EdgeThermostatCluster(CustomCluster, Thermostat):
         elif attrid == PROGRAM_OPER_MODE_ID:
             eco = bool(int(value) & ProgrammingOperationMode.Economy_mode)
             self._set_local(VIRTUAL_ECO_ID, t.Bool(eco))
-        elif from_device and attrid == self.AttributeDefs.auto_time.id and value:
+        elif from_device and attrid == self._attr_id("auto_time") and value:
             self._request_time_sync("automatisk tid på")
-        elif from_device and attrid == self.AttributeDefs.time_sync_flag.id and value:
+        elif from_device and attrid == self._attr_id("time_sync_flag") and value:
             self._request_time_sync("enheten ba om tid")
 
     # --- Lesing -------------------------------------------------------------------
@@ -364,7 +396,7 @@ class EdgeThermostatCluster(CustomCluster, Thermostat):
                     if attr_id == SENSOR_MODE_ID:
                         # zigpy oppdaterer cachen direkte ved skriving
                         self._sensor_mode_changed(value)
-                    elif attr_id == self.AttributeDefs.auto_time.id and value:
+                    elif attr_id == self._attr_id("auto_time") and value:
                         await self.sync_time()
 
         failed = [r for r in records if r.status != foundation.Status.SUCCESS]
@@ -401,13 +433,13 @@ class EdgeThermostatCluster(CustomCluster, Thermostat):
         if mode == EdgeControlMode.Effektregulator:
             payload = {
                 A.sensor_mode.name: SENSOR_MODE_POWER_REGULATOR,
-                A.regulator.name: REGULATOR_ON,
+                A.regulator.name: self._regulator_on_value(),
             }
         else:
             previous = self._last_sensor_mode
             payload = {
                 A.sensor_mode.name: EdgeSensorMode.Luft if previous is None else previous,
-                A.regulator.name: REGULATOR_OFF,
+                A.regulator.name: self._regulator_off_value(),
             }
         result = await super().write_attributes(payload)
         status = result[0][0].status
@@ -467,7 +499,7 @@ class EdgeThermostatCluster(CustomCluster, Thermostat):
 
     def _daily_time_sync(self) -> None:
         self._time_sync_handle = None
-        if self.get(self.AttributeDefs.auto_time.id):
+        if self._attr_id("auto_time") is not None and self.get("auto_time"):
             self.create_catching_task(self.sync_time())
 
     # --- Rapportering / konfigurasjon --------------------------------------------
@@ -475,15 +507,18 @@ class EdgeThermostatCluster(CustomCluster, Thermostat):
     async def configure_reporting_multiple(
         self, config: dict[ZCLAttributeDef, Any], *args, **kwargs
     ) -> dict[ZCLAttributeDef, foundation.Status]:
-        """Virtuelle attributter rapporteres via kildene sine."""
+        """Virtuelle (og omdirigerte) attributter rapporteres via kildene sine."""
         sources = {
             VIRTUAL_CONTROL_MODE_ID: SENSOR_MODE_ID,
             VIRTUAL_ECO_ID: PROGRAM_OPER_MODE_ID,
+            **self._REPORTING_REMAP,
         }
         handled: list[ZCLAttributeDef] = []
         remaining: dict[ZCLAttributeDef, Any] = {}
         for attr_def, cfg in config.items():
             vid = self._virtual_id(attr_def)
+            if vid is None and attr_def.id in self._REPORTING_REMAP:
+                vid = attr_def.id
             if vid is None:
                 remaining[attr_def] = cfg
                 continue
@@ -550,55 +585,220 @@ class EdgeUserInterfaceCluster(CustomCluster, UserInterface):
 # Quirk
 # --------------------------------------------------------------------------------------
 
-_TH_ID = EdgeThermostatCluster.cluster_id
-_UI_ID = EdgeUserInterfaceCluster.cluster_id
+# --------------------------------------------------------------------------------------
+# T7E-ZG / T5-ZG (Zigbee termostat 16A, 4512758/59)
+# --------------------------------------------------------------------------------------
+
+T7E_MANUFACTURERS: Final = ("HZC", "Namron AS")
+T7E_MODELS: Final = ("4512758", "4512759", "T7E-ZG", "T5-ZG", "T5_ZG")
+
+RUNNING_MODE_ID: Final = Thermostat.AttributeDefs.running_mode.id
+RUNNING_MODE_HEAT: Final = 0x04
+# 0x8007 på T7E: regulatorens varmeminutter (Homey: 0 = av, 1-30)
+T7E_REGULATOR_MINUTES: Final = (1, 30)
+T7E_REGULATOR_DEFAULT: Final = 30
+
+
+class T7ESensorMode(t.enum8):
+    """Følermodus (0x8004) på T7E - som Edge, pluss FP (5)."""
+
+    Luft = 0x00
+    Gulv = 0x01
+    Luft_og_gulv = 0x02
+    Ekstern = 0x03
+    Ekstern_og_gulv = 0x04
+    FP = 0x05
+
+
+def _valid_minutes(value: Any) -> int | None:
+    if value is None:
+        return None
+    lo, hi = T7E_REGULATOR_MINUTES
+    return int(value) if lo <= int(value) <= hi else None
+
+
+class T7EThermostatCluster(EdgeThermostatCluster):
+    """T7E: som Edge, men uten tidssynk/0x801D, og med driftsstatus fra Running Mode."""
+
+    _REPORTING_REMAP = {Thermostat.AttributeDefs.running_state.id: RUNNING_MODE_ID}
+
+    class AttributeDefs(EdgeThermostatCluster.AttributeDefs):
+        sensor_mode: Final = _hzc(SENSOR_MODE_ID, T7ESensorMode)
+        backlight_switch: Final = _hzc(0x8009, t.Bool)
+        # Finnes ikke på T7E (cluster.md)
+        time_sync_flag = None
+        time_sync_value = None
+        regulator_percentage = None
+        auto_time = None
+        max_heat_temp = None
+        screen_on_time = None
+        time_sync_trigger = None
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._last_regulator_minutes: int | None = None
+
+    def _update_attribute(self, attrid: Any, value: Any) -> None:
+        super()._update_attribute(attrid, value)
+        if value is None:
+            return
+        if attrid == RUNNING_MODE_ID:
+            state = (
+                RunningState.Heat_State_On
+                if int(value) == RUNNING_MODE_HEAT
+                else RunningState.Idle
+            )
+            self._set_local(Thermostat.AttributeDefs.running_state.id, state)
+        elif attrid == REGULATOR_ID and (minutes := _valid_minutes(value)) is not None:
+            self._last_regulator_minutes = minutes
+
+    def _regulator_on_value(self) -> int:
+        return (
+            _valid_minutes(self.get("regulator"))
+            or self._last_regulator_minutes
+            or T7E_REGULATOR_DEFAULT
+        )
+
+    def _regulator_off_value(self) -> int:
+        # Husk minuttene før de nullstilles, så de kommer tilbake ved neste bytte
+        if (minutes := _valid_minutes(self.get("regulator"))) is not None:
+            self._last_regulator_minutes = minutes
+        return REGULATOR_OFF
+
+
+# --------------------------------------------------------------------------------------
+# Quirks
+# --------------------------------------------------------------------------------------
+
+_TH_ID = Thermostat.cluster_id
+_UI_ID = UserInterface.cluster_id
 A = EdgeThermostatCluster.AttributeDefs
 _STATUS_REPORTING = ReportingConfig(min_interval=0, max_interval=900, reportable_change=1)
 
 
-def _builder() -> QuirkBuilder:
-    builder = QuirkBuilder(EDGE_MANUFACTURERS[0], EDGE_MODELS[0])
-    for manufacturer in EDGE_MANUFACTURERS:
-        for model in EDGE_MODELS:
-            if (manufacturer, model) != (EDGE_MANUFACTURERS[0], EDGE_MODELS[0]):
+def _builder(manufacturers: tuple[str, ...], models: tuple[str, ...]) -> QuirkBuilder:
+    builder = QuirkBuilder(manufacturers[0], models[0])
+    for manufacturer in manufacturers:
+        for model in models:
+            if (manufacturer, model) != (manufacturers[0], models[0]):
                 builder = builder.applies_to(manufacturer, model)
     return builder
 
 
+def _common(
+    builder: QuirkBuilder, cluster: type[EdgeThermostatCluster], sensor_mode: type
+) -> QuirkBuilder:
+    """Felles for alle HZC-termostatene."""
+    return (
+        builder.replaces(cluster)
+        .replaces(EdgeOnOffCluster)
+        .replaces(EdgeUserInterfaceCluster)
+        # Av/på dekkes av klimakortet. Level Control er oppført, men ikke i bruk (Homey).
+        .prevent_default_entity_creation(endpoint_id=1, cluster_id=OnOff.cluster_id)
+        .prevent_default_entity_creation(
+            endpoint_id=1, cluster_id=LevelControl.cluster_id
+        )
+        .prevent_default_entity_creation(
+            endpoint_id=1, cluster_id=_UI_ID, unique_id_suffix="keypad_lockout"
+        )
+        .prevent_default_entity_creation(
+            endpoint_id=1, cluster_id=_TH_ID, unique_id_suffix="setpoint_change_source"
+        )
+        .prevent_default_entity_creation(
+            endpoint_id=1,
+            cluster_id=_TH_ID,
+            unique_id_suffix="setpoint_change_source_timestamp",
+        )
+        .change_entity_metadata(
+            endpoint_id=1,
+            cluster_id=Metering.cluster_id,
+            unique_id_suffix="summation_delivered",
+            new_translation_key="namron_summation_delivered",
+            new_fallback_name="Energiforbruk",
+        )
+        # --- Drift ---
+        .enum(
+            A.control_mode.name,
+            EdgeControlMode,
+            _TH_ID,
+            translation_key="namron_control_mode",
+            fallback_name="Styremodus",
+        )
+        # Config, ikke standard: en standard-bryter gjør at API Gateway klassifiserer
+        # termostaten som bryter (switch prioriteres over climate i primary_entities).
+        .switch(
+            A.eco_mode.name,
+            _TH_ID,
+            translation_key="eco_mode",
+            fallback_name="ECO",
+        )
+        .switch(
+            A.frost_protection.name,
+            _TH_ID,
+            translation_key="frost_protection",
+            fallback_name="Frostvakt",
+        )
+        # --- Status ---
+        .sensor(
+            Thermostat.AttributeDefs.local_temperature.name,
+            _TH_ID,
+            divisor=100,
+            device_class=SensorDeviceClass.TEMPERATURE,
+            state_class=SensorStateClass.MEASUREMENT,
+            unit=UnitOfTemperature.CELSIUS,
+            unique_id_suffix="local_temperature",
+            translation_key="local_temperature",
+            fallback_name="Temperatur",
+        )
+        .binary_sensor(
+            A.window_open.name,
+            _TH_ID,
+            device_class=BinarySensorDeviceClass.WINDOW,
+            reporting_config=_STATUS_REPORTING,
+            translation_key="window_open",
+            fallback_name="Vindu åpent",
+        )
+        .binary_sensor(
+            A.fault.name,
+            _TH_ID,
+            device_class=BinarySensorDeviceClass.PROBLEM,
+            attribute_converter=has_fault,
+            reporting_config=ReportingConfig(
+                min_interval=0, max_interval=3600, reportable_change=1
+            ),
+            translation_key="fault",
+            fallback_name="Feil",
+        )
+        # --- Innstillinger ---
+        .enum(
+            A.sensor_mode.name,
+            sensor_mode,
+            _TH_ID,
+            translation_key="sensor_mode",
+            fallback_name="Følermodus",
+        )
+        .switch(
+            A.window_detection.name,
+            _TH_ID,
+            translation_key="namron_window_detection",
+            fallback_name="Åpent vindu-deteksjon",
+        )
+        .switch(
+            UserInterface.AttributeDefs.keypad_lockout.name,
+            _UI_ID,
+            translation_key="child_lock",
+            fallback_name="Barnesikring",
+        )
+    )
+
+
 namron_edge_thermostat = (
-    _builder()
-    .friendly_name(manufacturer="Namron", model="Edge termostat")
-    .replaces(EdgeThermostatCluster)
-    .replaces(EdgeOnOffCluster)
-    .replaces(EdgeUserInterfaceCluster)
-    # Av/på dekkes av klimakortet. Level Control er oppført, men ikke i bruk (Homey).
-    .prevent_default_entity_creation(endpoint_id=1, cluster_id=OnOff.cluster_id)
-    .prevent_default_entity_creation(endpoint_id=1, cluster_id=LevelControl.cluster_id)
-    .prevent_default_entity_creation(
-        endpoint_id=1, cluster_id=_UI_ID, unique_id_suffix="keypad_lockout"
-    )
-    .prevent_default_entity_creation(
-        endpoint_id=1, cluster_id=_TH_ID, unique_id_suffix="setpoint_change_source"
-    )
-    .prevent_default_entity_creation(
-        endpoint_id=1,
-        cluster_id=_TH_ID,
-        unique_id_suffix="setpoint_change_source_timestamp",
-    )
-    .change_entity_metadata(
-        endpoint_id=1,
-        cluster_id=Metering.cluster_id,
-        unique_id_suffix="summation_delivered",
-        new_translation_key="namron_summation_delivered",
-        new_fallback_name="Energiforbruk",
-    )
-    # --- Drift ---
-    .enum(
-        A.control_mode.name,
-        EdgeControlMode,
-        _TH_ID,
-        translation_key="namron_control_mode",
-        fallback_name="Styremodus",
+    _common(
+        _builder(EDGE_MANUFACTURERS, EDGE_MODELS).friendly_name(
+            manufacturer="Namron", model="Edge termostat"
+        ),
+        EdgeThermostatCluster,
+        EdgeSensorMode,
     )
     .number(
         A.regulator_percentage.name,
@@ -612,71 +812,6 @@ namron_edge_thermostat = (
         ),
         translation_key="regulator_percentage",
         fallback_name="Effektregulator: nivå",
-    )
-    # Config, ikke standard: en standard-bryter gjør at API Gateway klassifiserer
-    # termostaten som bryter (switch prioriteres over climate i primary_entities).
-    .switch(
-        A.eco_mode.name,
-        _TH_ID,
-        translation_key="eco_mode",
-        fallback_name="ECO",
-    )
-    .switch(
-        A.frost_protection.name,
-        _TH_ID,
-        translation_key="frost_protection",
-        fallback_name="Frostvakt",
-    )
-    # --- Status ---
-    .sensor(
-        Thermostat.AttributeDefs.local_temperature.name,
-        _TH_ID,
-        divisor=100,
-        device_class=SensorDeviceClass.TEMPERATURE,
-        state_class=SensorStateClass.MEASUREMENT,
-        unit=UnitOfTemperature.CELSIUS,
-        unique_id_suffix="local_temperature",
-        translation_key="local_temperature",
-        fallback_name="Temperatur",
-    )
-    .binary_sensor(
-        A.window_open.name,
-        _TH_ID,
-        device_class=BinarySensorDeviceClass.WINDOW,
-        reporting_config=_STATUS_REPORTING,
-        translation_key="window_open",
-        fallback_name="Vindu åpent",
-    )
-    .binary_sensor(
-        A.fault.name,
-        _TH_ID,
-        device_class=BinarySensorDeviceClass.PROBLEM,
-        attribute_converter=has_fault,
-        reporting_config=ReportingConfig(
-            min_interval=0, max_interval=3600, reportable_change=1
-        ),
-        translation_key="fault",
-        fallback_name="Feil",
-    )
-    # --- Innstillinger ---
-    .enum(
-        A.sensor_mode.name,
-        EdgeSensorMode,
-        _TH_ID,
-        translation_key="sensor_mode",
-        fallback_name="Følermodus",
-    )
-    .switch(
-        A.window_detection.name,
-        _TH_ID,
-        translation_key="namron_window_detection",
-        fallback_name="Åpent vindu-deteksjon",
-    )
-    .switch(
-        UserInterface.AttributeDefs.keypad_lockout.name,
-        _UI_ID,
-        translation_key="child_lock",
-        fallback_name="Barnesikring",
     )
     .number(
         A.max_heat_temp.name,
@@ -722,3 +857,53 @@ namron_edge_thermostat = (
     )
 )
 namron_edge_thermostat.add_to_registry()
+
+
+T7 = T7EThermostatCluster.AttributeDefs
+
+namron_t7e_thermostat = (
+    _common(
+        _builder(T7E_MANUFACTURERS, T7E_MODELS).friendly_name(
+            manufacturer="Namron", model="Zigbee termostat 16A"
+        ),
+        T7EThermostatCluster,
+        T7ESensorMode,
+    )
+    # Effektregulator-nivå: PI Heating Demand (0x0008), kun lesbar på fw 1.08. Samme
+    # translation_key som de skrivbare nivåene - API Gateway gjør den skrivebeskyttet
+    # fordi det er en sensor, ikke et tall.
+    .change_entity_metadata(
+        endpoint_id=1,
+        cluster_id=_TH_ID,
+        unique_id_suffix="pi_heating_demand",
+        new_translation_key="regulator_percentage",
+        new_fallback_name="Effektregulator: nivå",
+    )
+    .number(
+        T7.regulator.name,
+        _TH_ID,
+        min_value=T7E_REGULATOR_MINUTES[0],
+        max_value=T7E_REGULATOR_MINUTES[1],
+        step=1,
+        unit=UnitOfTime.MINUTES,
+        translation_key="regulator_minutes",
+        fallback_name="Effektregulator: varmeminutter",
+    )
+    .number(
+        T7.backlight.name,
+        _TH_ID,
+        min_value=10,
+        max_value=100,
+        step=10,
+        unit=PERCENTAGE,
+        translation_key="idle_backlight",
+        fallback_name="Bakgrunnslys i hvile",
+    )
+    .switch(
+        T7.backlight_switch.name,
+        _TH_ID,
+        translation_key="backlight_switch",
+        fallback_name="Bakgrunnslys",
+    )
+)
+namron_t7e_thermostat.add_to_registry()
